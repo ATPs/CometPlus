@@ -175,3 +175,5 @@ AGENTS.md
 .vscode/
 tmp*/
 .git/
+
+release/
