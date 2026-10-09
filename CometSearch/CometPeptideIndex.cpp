@@ -15,6 +15,7 @@
 
 #include "CometPeptideIndex.h"
 #include "CometMassSpecUtils.h"   // ProteinTermRuleMask()
+#include "CometPlusMultiDB.h"
 
 // For GenerateVariantArray()'s page-granular staging buffer (AllocStagingPages() et al.):
 // mmap/madvise/munmap on POSIX; Windows uses plain malloc/free (see AllocStagingPages()'s
@@ -24,6 +25,8 @@
 #endif
 
 extern comet_fileoffset_t clSizeCometFileOffset;
+
+static bool g_bCometPlusMultiIdxLoading = false;
 
 
 CometPeptideIndex::CometPeptideIndex()
@@ -84,7 +87,7 @@ CometPeptideIndex::~CometPeptideIndex()
 // Old-format files (the pre-Phase-0.5 unified format, the pre-unification PI_DB-only v2
 // format, or FI_DB's separate pre-unification plain-index format) are rejected by the
 // header check below with a clear rebuild message rather than being misread.
-bool CometPeptideIndex::ReadPeptideIndex(bool bIsRTS)
+bool CometPeptideIndex::ReadPeptideIndexSingle(bool bIsRTS)
 {
    (void)bIsRTS;   // reserved for RTS-vs-batch-specific behavior; not yet used
 
@@ -544,15 +547,18 @@ bool CometPeptideIndex::ReadPeptideIndex(bool bIsRTS)
    // (via AddFragmentsThreadProc()) already consumes MOD_NUMBERS_POOL/MOD_SEQS_POOL/etc. from wherever
    // they came from, unchanged whether that's a disk read (pre-Phase-0.5) or this in-memory
    // regeneration.
-   CometFragmentIndex::PermuteIndexPeptideMods(g_vRawPeptides);
-
-   if (g_staticParams.iDbType == DbType::PI_DB)
+   if (!g_bCometPlusMultiIdxLoading)
    {
-      if (!GenerateVariantArray())
-         return false;
-   }
+      CometFragmentIndex::PermuteIndexPeptideMods(g_vRawPeptides);
 
-   LogIndexMemoryReport();
+      if (g_staticParams.iDbType == DbType::PI_DB)
+      {
+         if (!GenerateVariantArray())
+            return false;
+      }
+
+      LogIndexMemoryReport();
+   }
 
    // Both guard flags set: PI_DB code checks g_bPeptideIndexRead, FI_DB code (still, after
    // this unification) checks g_bPlainPeptideIndexRead -- see
@@ -563,6 +569,156 @@ bool CometPeptideIndex::ReadPeptideIndex(bool bIsRTS)
    g_bPeptideIndexRead = true;
    g_bPlainPeptideIndexRead = true;
 
+   return true;
+}
+
+bool CometPeptideIndex::ReadPeptideIndex(bool bIsRTS)
+{
+   if (!g_bCometPlusMultiIdxMode || g_vCometPlusIdxContexts.size() <= 1)
+      return ReadPeptideIndexSingle(bIsRTS);
+   return ReadPeptideIndexMulti(bIsRTS);
+}
+
+bool CometPeptideIndex::ReadPeptideIndexMulti(bool bIsRTS)
+{
+   struct MergedPeptide
+   {
+      string sSequence;
+      char cPrevAA;
+      char cNextAA;
+      double dPepMass;
+      unsigned short siFilter;
+      vector<pair<int, unsigned char>> vProteins;
+   };
+
+   vector<MergedPeptide> vMergedPeptides;
+   map<string, int> mPeptideToIndex;
+   map<string, int> mNameToGlobal;
+   vector<string> vNames;
+   string sSavedDatabase = g_staticParams.databaseInfo.szDatabase;
+   g_vRawPeptides.clear();
+   g_pvProteinsList.clear();
+   g_pvProteinNameCache.clear();
+   g_dbIndexVariants.clear();
+   g_fragmentPeptides.clear();
+
+   g_bCometPlusMultiIdxLoading = true;
+   for (size_t iContext = 0; iContext < g_vCometPlusIdxContexts.size(); ++iContext)
+   {
+      const string& sPath = g_vCometPlusIdxContexts[iContext].sPath;
+      strncpy(g_staticParams.databaseInfo.szDatabase, sPath.c_str(), SIZE_FILE - 1);
+      g_staticParams.databaseInfo.szDatabase[SIZE_FILE - 1] = '\0';
+      g_bPeptideIndexRead = false;
+      g_bPlainPeptideIndexRead = false;
+
+      if (!ReadPeptideIndexSingle(bIsRTS))
+      {
+         g_bCometPlusMultiIdxLoading = false;
+         strncpy(g_staticParams.databaseInfo.szDatabase, sSavedDatabase.c_str(), SIZE_FILE - 1);
+         g_staticParams.databaseInfo.szDatabase[SIZE_FILE - 1] = '\0';
+         return false;
+      }
+
+      vector<int> vLocalToGlobal(g_pvProteinNameCache.size());
+      for (size_t j = 0; j < g_pvProteinNameCache.size(); ++j)
+      {
+         auto it = mNameToGlobal.find(g_pvProteinNameCache[j]);
+         int iGlobal;
+         if (it == mNameToGlobal.end())
+         {
+            iGlobal = (int)vNames.size();
+            mNameToGlobal[g_pvProteinNameCache[j]] = iGlobal;
+            vNames.push_back(g_pvProteinNameCache[j]);
+         }
+         else
+            iGlobal = it->second;
+         vLocalToGlobal[j] = iGlobal;
+      }
+
+      for (size_t iPep = 0; iPep < g_vRawPeptides.size(); ++iPep)
+      {
+         RawPeptideView raw = g_vRawPeptides[iPep];
+         string sKey(raw.szPeptide, raw.iLen);
+         sKey.push_back('\0');
+         sKey.push_back(raw.cPrevAA);
+         sKey.push_back(raw.cNextAA);
+         sKey.append(reinterpret_cast<const char*>(&raw.dPepMass), sizeof(raw.dPepMass));
+         sKey.append(reinterpret_cast<const char*>(&raw.siVarModProteinFilter), sizeof(raw.siVarModProteinFilter));
+
+         auto itPep = mPeptideToIndex.find(sKey);
+         int iMerged;
+         if (itPep == mPeptideToIndex.end())
+         {
+            iMerged = (int)vMergedPeptides.size();
+            mPeptideToIndex[sKey] = iMerged;
+            MergedPeptide merged{string(raw.szPeptide, raw.iLen), raw.cPrevAA, raw.cNextAA,
+               raw.dPepMass, raw.siVarModProteinFilter, {}};
+            vMergedPeptides.push_back(std::move(merged));
+         }
+         else
+            iMerged = itPep->second;
+
+         ProteinsListCSR::Row row = g_pvProteinsList[(size_t)raw.lIndexProteinFilePosition];
+         map<int, unsigned char> mExisting;
+         for (const auto& p : vMergedPeptides[iMerged].vProteins)
+            mExisting[p.first] |= p.second;
+         for (size_t j = 0; j < row.size(); ++j)
+            mExisting[(int)vLocalToGlobal[row[j]]] |= row.flags(j);
+         vMergedPeptides[iMerged].vProteins.clear();
+         for (auto it = mExisting.begin(); it != mExisting.end(); ++it)
+            vMergedPeptides[iMerged].vProteins.push_back(*it);
+      }
+
+   }
+   g_bCometPlusMultiIdxLoading = false;
+
+   g_vRawPeptides.clear();
+   g_vRawPeptides.reserve(vMergedPeptides.size(), 0);
+   g_pvProteinsList.clear();
+   g_pvProteinsList.reserve(vMergedPeptides.size());
+   map<string, int> mFinalRow;
+   vector<int> vMergedRow(vMergedPeptides.size(), -1);
+   for (size_t i = 0; i < vMergedPeptides.size(); ++i)
+   {
+      string sKey;
+      for (const auto& p : vMergedPeptides[i].vProteins)
+         sKey += to_string(p.first) + ":" + to_string((unsigned int)p.second) + ",";
+      auto it = mFinalRow.find(sKey);
+      if (it != mFinalRow.end())
+      {
+         vMergedRow[i] = it->second;
+         continue;
+      }
+      vector<unsigned int> flat;
+      vector<unsigned char> flags;
+      vector<uint32_t> cnt(1, (uint32_t)vMergedPeptides[i].vProteins.size());
+      for (const auto& p : vMergedPeptides[i].vProteins)
+      {
+         flat.push_back((unsigned int)p.first);
+         flags.push_back(p.second);
+      }
+      if (!g_pvProteinsList.append_flat(flat, cnt, flags))
+         return false;
+      int iRow = (int)g_pvProteinsList.size() - 1;
+      mFinalRow[sKey] = iRow;
+      vMergedRow[i] = iRow;
+   }
+   for (size_t i = 0; i < vMergedPeptides.size(); ++i)
+   {
+      const MergedPeptide& merged = vMergedPeptides[i];
+      if (!g_vRawPeptides.push_back(merged.sSequence.data(), (int)merged.sSequence.size(),
+            merged.cPrevAA, merged.cNextAA, merged.dPepMass, merged.siFilter, vMergedRow[i]))
+         return false;
+   }
+   g_pvProteinNameCache = std::move(vNames);
+   strncpy(g_staticParams.databaseInfo.szDatabase, sSavedDatabase.c_str(), SIZE_FILE - 1);
+   g_staticParams.databaseInfo.szDatabase[SIZE_FILE - 1] = '\0';
+   CometFragmentIndex::PermuteIndexPeptideMods(g_vRawPeptides);
+   if (g_staticParams.iDbType == DbType::PI_DB && !GenerateVariantArray())
+      return false;
+   LogIndexMemoryReport();
+   g_bPeptideIndexRead = true;
+   g_bPlainPeptideIndexRead = true;
    return true;
 }
 

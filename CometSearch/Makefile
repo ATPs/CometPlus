@@ -13,6 +13,7 @@ MSTPATH = ../$(MSTOOLKIT)
 endif
 
 UNAME_S := $(shell uname -s)
+override CXXFLAGS += -pthread
 ifeq ($(UNAME_S),Darwin)
    override CXXFLAGS += -O3 -std=c++20 -fpermissive -Wall -Wextra -Wno-write-strings -Wno-unknown-pragmas -Wno-char-subscripts -Wno-unused-result -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -DGCC -D_NOSQLITE -D__int64=off64_t -I. -I$(MSTPATH)/include -I$(MSTPATH)/extern/expat-2.2.9/lib -I$(MSTPATH)/extern/zlib-1.2.11 -I../$(ASCOREPRO)/include
 else

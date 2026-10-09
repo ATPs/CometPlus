@@ -87,16 +87,14 @@ static bool ParseIdxHeaderValues(const string& sPath,
    }
 
    string sFirst = szBuf;
-   if (sFirst.find("Comet peptide index") == 0)
-      iIndexDbType = 2;
-   else if (sFirst.find("Comet fragment ion index") == 0)
-      iIndexDbType = 1;
-   else
+   if (sFirst.find("Comet index database v5") != 0)
    {
       fclose(fp);
       sErrorMsg = " Error - unsupported index header in \"" + sPath + "\": " + sFirst;
       return false;
    }
+
+   iIndexDbType = 0;
 
    while (fgets(szBuf, SIZE_BUF, fp))
    {
@@ -114,6 +112,26 @@ static bool ParseIdxHeaderValues(const string& sPath,
       string sKey = TrimString(sLine.substr(0, pos));
       string sVal = TrimString(sLine.substr(pos + 1));
       mHeaderValues[sKey] = sVal;
+      if (sKey == "IndexSearchType")
+      {
+         if (sVal == "peptide index")
+            iIndexDbType = 2;
+         else if (sVal == "fragment ion index")
+            iIndexDbType = 1;
+         else
+         {
+            fclose(fp);
+            sErrorMsg = " Error - unsupported IndexSearchType in \"" + sPath + "\": " + sVal + "\n";
+            return false;
+         }
+      }
+   }
+
+   if (iIndexDbType == 0)
+   {
+      fclose(fp);
+      sErrorMsg = " Error - index file \"" + sPath + "\" has no valid IndexSearchType header.\n";
+      return false;
    }
 
    fclose(fp);
@@ -320,7 +338,7 @@ bool CometPlusReadProteinSetsForContext(FILE* fp,
 
       char szProteinName[WIDTH_REFERENCE];
       comet_fseek(fp, lOffset, SEEK_SET);
-      if (fscanf(fp, "%500s", szProteinName) != 1)
+      if (fscanf(fp, "%255s", szProteinName) != 1)
       {
          sErrorMsg = " Error - cannot read protein name at offset "
             + std::to_string((long long)lOffset) + " in \"" + ctx.sPath + "\".\n";

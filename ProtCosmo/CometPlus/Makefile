@@ -16,6 +16,7 @@ ifeq ($(STATIC),1)
 endif
 
 UNAME_S := $(shell uname -s)
+override CXXFLAGS += -pthread
 ifeq ($(UNAME_S),Darwin)
    override CXXFLAGS += -O3 -std=c++20 -fpermissive -Wall -Wextra -Wno-char-subscripts -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D__LINUX__ -D_NOSQLITE \
       -I$(ROOT)/$(MSTOOLKIT)/include -I$(ROOT)/$(MSTOOLKIT)/extern/expat-2.2.9/lib -I$(ROOT)/$(MSTOOLKIT)/extern/zlib-1.2.11 \
@@ -68,7 +69,7 @@ endif
 
 ifeq ($(STATIC),1)
    OBJS += $(OBJDIR)/StaticCompat.o
-   LDFLAGS += -static
+   LDFLAGS += -static -pthread
 endif
 
 all: $(EXECNAME)

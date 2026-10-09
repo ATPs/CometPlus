@@ -30,7 +30,11 @@ class SearchMemoryPool
 {
 public:
    SearchMemoryPool() = default;
-   ~SearchMemoryPool() { if (_allocated) _deallocate(_nSlots); }
+   // Process-exit teardown can run after other static Comet state has already
+   // been destroyed. Search paths release the pool explicitly through
+   // DeallocateMemory(); leaving the final static allocation to the OS avoids
+   // calling into partially torn-down allocator state from exit handlers.
+   ~SearchMemoryPool() = default;
 
    // Allocates nSlots scratch arrays each of iArraySize bools, plus nSlots each of
    // the PI_DB target/decoy ion-mass and precursor-NL scratch buffers (element

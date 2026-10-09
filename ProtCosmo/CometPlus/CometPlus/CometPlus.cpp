@@ -34,6 +34,11 @@ using namespace CometInterfaces;
 string g_sCometPlusExecutablePath;
 bool g_bCometPlusKeepTempFiles = false;
 
+static void ReleaseCometSearchManagerAtExit()
+{
+   CometInterfaces::ReleaseCometSearchManager();
+}
+
 static string ResolveExecutablePathLocal(const char* pszArgv0)
 {
    if (pszArgv0 == NULL || *pszArgv0 == '\0')
@@ -84,6 +89,7 @@ int main(int argc, char *argv[])
 
    vector<InputFileInfo*> pvInputFiles;
    ICometSearchManager* pCometSearchMgr = GetCometSearchManager();
+   std::atexit(ReleaseCometSearchManagerAtExit);
    char szParamsFile[SIZE_FILE];
    string sMergedDatabasePath;
    vector<string> vTempArtifacts;

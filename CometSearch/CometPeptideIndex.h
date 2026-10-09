@@ -38,6 +38,8 @@ public:
    // search path (via CometSearch::EnsurePeptideIndexLoaded()). Reserved for
    // RTS-vs-batch-specific behavior (e.g. logging); no such behavior exists yet.
    static bool ReadPeptideIndex(bool bIsRTS);
+   static bool ReadPeptideIndexSingle(bool bIsRTS);
+   static bool ReadPeptideIndexMulti(bool bIsRTS);
    static bool WritePeptideIndex(ThreadPool* tp);
 
    // docs/20260730_PI_reduction.md Phase 0.5 / docs/20260827_PI_memory.md Phase 2: builds

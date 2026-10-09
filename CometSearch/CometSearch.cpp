@@ -46,7 +46,12 @@ bool** CometSearch::_ppbDuplFragmentArr = nullptr;
 // TODO(Phase N): s_pool is a file-static singleton.  Move it into a
 // per-instance context (RtsContext / CometSearchManager member) before
 // multiple concurrent RTS instances are viable.
-static SearchMemoryPool s_pool;
+// Keep the synchronization object alive until the OS reclaims the process. A
+// file-static condition_variable can be destroyed after libc teardown in a
+// statically linked binary, which makes exit() error paths crash before status
+// reaches the caller. The allocated buffers are still released explicitly by
+// DeallocateMemory().
+static SearchMemoryPool* s_pool = new SearchMemoryPool();
 
 // Terminal variable-mod eligibility on the plain-FASTA search path.  'n'/'c' in
 // szVarModChar mean any peptide terminus; '^'/'$' restrict the mod to the protein
@@ -311,21 +316,21 @@ bool CometSearch::AllocateMemory(int maxNumThreads)
    // must be valid.
    size_t nBinnedPrecursorNLElems = (size_t)MAX_PRECURSOR_NL_SIZE * (MAX_PRECURSOR_CHARGE + 1);
 
-   if (!s_pool.allocate(maxNumThreads, g_staticParams.iArraySizeGlobal, nBinnedIonMassesElems, nBinnedPrecursorNLElems))
+   if (!s_pool->allocate(maxNumThreads, g_staticParams.iArraySizeGlobal, nBinnedIonMassesElems, nBinnedPrecursorNLElems))
       return false;
 
    try
    {
       _ppbDuplFragmentArr = new bool*[maxNumThreads];
       for (int i = 0; i < maxNumThreads; ++i)
-         _ppbDuplFragmentArr[i] = s_pool.duplFragmentArr(i);
+         _ppbDuplFragmentArr[i] = s_pool->duplFragmentArr(i);
    }
    catch (const std::bad_alloc& ba)
    {
       string strErrorMsg = " Error - AllocateMemory alias arrays failed. bad_alloc: " + std::string(ba.what()) + ".\n";
       g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
       logerr(strErrorMsg);
-      s_pool.deallocate();
+      s_pool->deallocate();
       g_bCometSearchMemoryAllocated = false;
       return false;
    }
@@ -340,7 +345,7 @@ bool CometSearch::DeallocateMemory(int /*maxNumThreads*/)
    if (!g_bCometSearchMemoryAllocated)
       return true;
 
-   s_pool.deallocate();
+   s_pool->deallocate();
 
    // _ppbDuplFragmentArr holds pointers into s_pool's scratch arrays; those
    // are already freed by s_pool.deallocate().  Only free the alias array itself.
@@ -356,7 +361,7 @@ bool CometSearch::DeallocateMemory(int /*maxNumThreads*/)
 // Returns the slot index (0..iNumThreads-1), or -1 on timeout.
 int CometSearch::AcquirePoolSlot()
 {
-   return s_pool.acquireSlot();
+   return s_pool->acquireSlot();
 }
 
 
@@ -461,7 +466,7 @@ bool CometSearch::RunSearch(Query* pQuery)
          logerr(" Error - could not acquire memory pool slot for thread-local FI search.\n");
          return false;
       }
-      SearchMemoryPoolSlotGuard guard{s_pool, iSlot};
+      SearchMemoryPoolSlotGuard guard{*s_pool, iSlot};
       SearchFragmentIndex(pQuery, _ppbDuplFragmentArr[iSlot], iSlot);
    }
    else if (g_staticParams.iDbType == DbType::PI_DB)  // peptide index
@@ -475,7 +480,7 @@ bool CometSearch::RunSearch(Query* pQuery)
          logerr(" Error - could not acquire memory pool slot for thread-local PI search.\n");
          return false;
       }
-      SearchMemoryPoolSlotGuard guard{s_pool, iSlot};
+      SearchMemoryPoolSlotGuard guard{*s_pool, iSlot};
       SearchPeptideIndex(pQuery, _ppbDuplFragmentArr[iSlot], iSlot);
    }
    else
@@ -539,7 +544,7 @@ bool CometSearch::RunSearch(int iPercentStart,
                bAllSlotsAcquired = false;
                return;
             }
-            SearchMemoryPoolSlotGuard guard{s_pool, iSlot};
+            SearchMemoryPoolSlotGuard guard{*s_pool, iSlot};
             SearchFragmentIndex(queries.at(iWhichQuery), _ppbDuplFragmentArr[iSlot], iSlot);
          });
       }
@@ -1546,7 +1551,7 @@ void CometSearch::SearchThreadProc(SearchThreadData *pSearchThreadData,
       return;
    }
 
-   SearchMemoryPoolSlotGuard guard{s_pool, i};
+   SearchMemoryPoolSlotGuard guard{*s_pool, i};
 
    // Heap-allocate to avoid thread stack overflow: CometSearch has ~295 KB of
    // member arrays (_uiBinnedIonMasses, etc.) that would exhaust the 1 MB thread
@@ -1745,8 +1750,8 @@ void CometSearch::SearchFragmentIndex(Query* pQuery,
    // so this ~143 KB array isn't re-declared on the stack on every call -- same pattern
    // AnalyzePeptideIndex() already uses for the PI_DB path; the pool is sized identically
    // regardless of iDbType, so no allocation-side change is needed here.
-   auto& uiBinnedIonMasses = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool.binnedIonMasses(iSlot));
-   auto& uiBinnedPrecursorNL = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool.binnedPrecursorNL(iSlot));
+   auto& uiBinnedIonMasses = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool->binnedIonMasses(iSlot));
+   auto& uiBinnedPrecursorNL = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool->binnedPrecursorNL(iSlot));
 
    mPeptides.clear();
 
@@ -2441,7 +2446,7 @@ bool CometSearch::SearchPeptideIndex(ThreadPool* tp, vector<Query*>& queries)
             bAllSlotsAcquired = false;
             return;
          }
-         SearchMemoryPoolSlotGuard guard{s_pool, iSlot};
+         SearchMemoryPoolSlotGuard guard{*s_pool, iSlot};
          SearchPeptideIndex(queries.at(iWhichQuery), _ppbDuplFragmentArr[iSlot], iSlot);
       });
    }
@@ -2644,8 +2649,8 @@ void CometSearch::AnalyzePeptideIndex(Query* pQuery,
    // Peptide index will apply up to VMODS, fragment ion index goes to FRAGINDEXVMODS
    // Pool-backed (sized once per thread in AllocateMemory()) instead of stack-local,
    // so this ~142 KB array isn't re-declared on the stack for every candidate.
-   auto& uiBinnedIonMasses = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool.binnedIonMasses(iSlot));
-   auto& uiBinnedPrecursorNL = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool.binnedPrecursorNL(iSlot));
+   auto& uiBinnedIonMasses = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool->binnedIonMasses(iSlot));
+   auto& uiBinnedPrecursorNL = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool->binnedPrecursorNL(iSlot));
 
    char szProtein[MAX_PEPTIDE_LEN_P2 + 1];
 
@@ -2977,8 +2982,8 @@ void CometSearch::AnalyzePeptideIndex(Query* pQuery,
       int piVarModSitesDecoy[MAX_PEPTIDE_LEN_P2];
       double pdAAforwardDecoy[MAX_PEPTIDE_LEN];
       double pdAAreverseDecoy[MAX_PEPTIDE_LEN];
-      auto& uiBinnedIonMassesDecoy = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool.binnedIonMassesDecoy(iSlot));
-      auto& uiBinnedPrecursorNLDecoy = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool.binnedPrecursorNLDecoy(iSlot));
+      auto& uiBinnedIonMassesDecoy = *reinterpret_cast<unsigned int(*)[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2]>(s_pool->binnedIonMassesDecoy(iSlot));
+      auto& uiBinnedPrecursorNLDecoy = *reinterpret_cast<unsigned int(*)[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1]>(s_pool->binnedPrecursorNLDecoy(iSlot));
       int iFoundVariableModDecoy = 0;
 
       // Pseudo-reverse the sequence and move every variable mod with its residue
