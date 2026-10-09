@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,34 +31,26 @@ CometWriteSqt::~CometWriteSqt()
 
 void CometWriteSqt::WriteSqt(FILE *fpout,
                              FILE *fpoutd,
-                             FILE *fpdb)
+                             FILE *fpdb,
+                             const vector<Query*>& queries)
 {
    int i;
 
    // Print out the separate decoy hits.
    if (g_staticParams.options.iDecoySearch == 2)
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 1, fpout, fpdb);
-      }
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 2, fpoutd, fpdb);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 1, fpout, fpdb, queries);
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 2, fpoutd, fpdb, queries);
    }
    else
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 0, fpout, fpdb);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 0, fpout, fpdb, queries);
    }
 }
 
@@ -74,7 +66,7 @@ void CometWriteSqt::PrintSqtHeader(FILE *fpout,
    fprintf(fpout, "H\n");
    fprintf(fpout, "H\tStartTime\t%s\n", g_staticParams.szDate);
    time(&tTime);
-   strftime(szEndDate, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tTime));
+   strftime(szEndDate, 26, "%m/%d/%Y, %I:%M:%S %p", comet_localtime(&tTime));
    fprintf(fpout, "H\tEndTime\t%s\n", szEndDate);
    fprintf(fpout, "H\n");
 
@@ -176,13 +168,14 @@ void CometWriteSqt::PrintSqtHeader(FILE *fpout,
 void CometWriteSqt::PrintResults(int iWhichQuery,
                                  int iPrintTargetDecoy,
                                  FILE *fpout,
-                                 FILE *fpdb)
+                                 FILE *fpdb,
+                                 const vector<Query*>& queries)
 {
    int  i,
         iNumPrintLines;
    std::ostringstream oss;
 
-   Query* pQuery = g_pvQuery.at(iWhichQuery);
+   Query* pQuery = queries.at(iWhichQuery);
 
    Results *pOutput;
 
@@ -224,7 +217,7 @@ void CometWriteSqt::PrintResults(int iWhichQuery,
    for (i=0; i<iNumPrintLines; ++i)
    {
       if (pOutput[i].fXcorr > g_staticParams.options.dMinimumXcorr)
-         PrintSqtLine(iWhichQuery, i, pOutput, fpout, fpdb, iPrintTargetDecoy);
+         PrintSqtLine(iWhichQuery, i, pOutput, fpout, fpdb, iPrintTargetDecoy, queries);
    }
 }
 
@@ -234,7 +227,8 @@ void CometWriteSqt::PrintSqtLine(int iWhichQuery,
                                  Results *pOutput,
                                  FILE *fpout,
                                  FILE *fpdb,
-                                 int iPrintTargetDecoy)
+                                 int iPrintTargetDecoy,
+                                 const vector<Query*>& queries)
 {
    int i;
    std::ostringstream oss;
@@ -290,6 +284,8 @@ void CometWriteSqt::PrintSqtLine(int iWhichQuery,
          oss << pOutput[iWhichResult].szPeptide[i];
 
          if (g_staticParams.variableModParameters.bVarModSearch &&
+            pOutput[iWhichResult].piVarModSites[i] > 0 &&
+            pOutput[iWhichResult].piVarModSites[i] < COMPOUNDMODS_OFFSET &&
             !isEqual(g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[i] - 1].dVarModMass, 0.0))
          {
             oss << g_staticParams.variableModParameters.cModCode[pOutput[iWhichResult].piVarModSites[i] - 1];
@@ -335,7 +331,7 @@ void CometWriteSqt::PrintSqtLine(int iWhichQuery,
    bool bReturnFulProteinString = false;
 
    CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy,
-      bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys);
+      bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys, queries);
 
    if (iPrintTargetDecoy != 2)  // if not decoy only, print target proteins
    {

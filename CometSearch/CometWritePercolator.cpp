@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,54 +16,9 @@
 #include "Common.h"
 #include "CometDataInternal.h"
 #include "CometMassSpecUtils.h"
-#include "CometPlusMultiDB.h"
 #include "CometWritePercolator.h"
 #include "CometStatus.h"
 #include <math.h>
-
-static std::string GetSpecIdFileStem(const std::string& sPathLike)
-{
-   if (sPathLike.empty())
-      return sPathLike;
-
-   size_t iSlashPos = sPathLike.find_last_of("/\\");
-   std::string sName = (iSlashPos == std::string::npos) ? sPathLike : sPathLike.substr(iSlashPos + 1);
-
-   size_t iDotPos = sName.find_last_of('.');
-   if (iDotPos != std::string::npos)
-      sName = sName.substr(0, iDotPos);
-
-   return sName;
-}
-
-static bool IsMgfPlaceholderTitleBase(const std::string& sBase)
-{
-   return (sBase.length() == 4
-         && (tolower((unsigned char)sBase[0]) == 't')
-         && (tolower((unsigned char)sBase[1]) == 'e')
-         && (tolower((unsigned char)sBase[2]) == 's')
-         && (tolower((unsigned char)sBase[3]) == 't'));
-}
-
-static std::string GetPercolatorSpecIdBase(const Query* pQuery)
-{
-   std::string sBase = GetSpecIdFileStem(g_staticParams.inputFile.szBaseName);
-
-   if (!g_bCometPlusNovelOutputOnly || pQuery == NULL)
-      return sBase;
-
-   if (pQuery->_spectrumInfoInternal.szNativeID[0] == '\0')
-      return sBase;
-
-   std::string sNativeId = pQuery->_spectrumInfoInternal.szNativeID;
-   size_t iDotPos = sNativeId.find('.');
-   std::string sSourceBase = (iDotPos == std::string::npos) ? sNativeId : sNativeId.substr(0, iDotPos);
-
-   if (!sSourceBase.empty() && !IsMgfPlaceholderTitleBase(sSourceBase))
-      return sSourceBase;
-
-   return sBase;
-}
 
 
 CometWritePercolator::CometWritePercolator()
@@ -77,29 +32,28 @@ CometWritePercolator::~CometWritePercolator()
 
 
 bool CometWritePercolator::WritePercolator(FILE *fpout,
-                                           FILE *fpdb)
+                                           FILE *fpdb,
+                                           const vector<Query*>& queries)
 {
    int i;
    int iLenDecoyPrefix = (int)strlen(g_staticParams.szDecoyPrefix);
 
    // Print results.
-   for (i=0; i<(int)g_pvQuery.size(); ++i)
+   for (i=0; i<(int)queries.size(); ++i)
    {
-      if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-         continue;
-
-      if (g_pvQuery.at(i)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
+      if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries)
+            && queries.at(i)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
       {
-         PrintResults(i, fpout, fpdb, 0, iLenDecoyPrefix);  // print search hit (could be decoy if g_staticParams.options.iDecoySearch=1)
+         PrintResults(i, fpout, fpdb, 0, iLenDecoyPrefix, queries);
       }
 
-      if (g_staticParams.options.iDecoySearch == 2 && g_pvQuery.at(i)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr)
+      if (g_staticParams.options.iDecoySearch == 2
+            && CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries)
+            && queries.at(i)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr)
       {
-         PrintResults(i, fpout, fpdb, 2, iLenDecoyPrefix);  // print decoy hit
+         PrintResults(i, fpout, fpdb, 2, iLenDecoyPrefix, queries);
       }
    }
-
-   fflush(fpout);
 
    return true;
 }
@@ -132,8 +86,6 @@ void CometWritePercolator::WritePercolatorHeader(FILE *fpout)
    fprintf(fpout, "absdM\t");
    fprintf(fpout, "Peptide\t");
    fprintf(fpout, "Proteins\n");
-
-   fflush(fpout);
 }
 
 
@@ -141,11 +93,12 @@ bool CometWritePercolator::PrintResults(int iWhichQuery,
                                         FILE *fpout,
                                         FILE *fpdb,
                                         int iPrintTargetDecoy,
-                                        int iLenDecoyPrefix)
+                                        int iLenDecoyPrefix,
+                                        const vector<Query*>& queries)
 {
    int  iNumPrintLines;
 
-   Query* pQuery = g_pvQuery.at(iWhichQuery);
+   Query* pQuery = queries.at(iWhichQuery);
 
    Results *pOutput;
 
@@ -168,9 +121,8 @@ bool CometWritePercolator::PrintResults(int iWhichQuery,
       if (pOutput[iWhichResult].fXcorr <= g_staticParams.options.dMinimumXcorr)
          continue;
 
-      std::string sSpecIdBase = GetPercolatorSpecIdBase(pQuery);
       fprintf(fpout, "%s_%d_%d_%d\t",    // id
-            sSpecIdBase.c_str(),
+            g_staticParams.inputFile.szBaseName,
             pQuery->_spectrumInfoInternal.iScanNumber,
             pQuery->_spectrumInfoInternal.usiChargeState,
             iWhichResult+1);
@@ -180,7 +132,7 @@ bool CometWritePercolator::PrintResults(int iWhichQuery,
 
       unsigned int uiNumTotProteins = 0;  // unused in pin
       bool bReturnFulProteinString = false;
-      CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys);
+      CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys, queries);
 
       if (g_staticParams.options.iDecoySearch) // using Comet's internal decoys
       {
@@ -217,7 +169,7 @@ bool CometWritePercolator::PrintResults(int iWhichQuery,
       fprintf(fpout, "%0.6f\t", pQuery->_pepMassInfo.dExpPepMass);  //ExpMass
       fprintf(fpout, "%0.6f\t", pOutput[iWhichResult].dPepMass);  //CalcMass
 
-      PrintPercolatorSearchHit(iWhichQuery, iWhichResult, iPrintTargetDecoy, pOutput, fpout, vProteinTargets, vProteinDecoys);
+      PrintPercolatorSearchHit(iWhichQuery, iWhichResult, iPrintTargetDecoy, pOutput, fpout, vProteinTargets, vProteinDecoys, queries);
    }
 
    return true;
@@ -229,15 +181,15 @@ void CometWritePercolator::PrintPercolatorSearchHit(int iWhichQuery,
                                                     int iPrintTargetDecoy,
                                                     Results *pOutput,
                                                     FILE *fpout,
-
-                                                    vector<string> vProteinTargets,
-                                                    vector<string> vProteinDecoys)
+                                                    const vector<string>& vProteinTargets,
+                                                    const vector<string>& vProteinDecoys,
+                                                    const vector<Query*>& queries)
 {
    int iNterm;
    int iCterm;
    int iNMC;
 
-   Query* pQuery = g_pvQuery.at(iWhichQuery);
+   Query* pQuery = queries.at(iWhichQuery);
 
    CalcNTTNMC(pOutput, iWhichResult, &iNterm, &iCterm, &iNMC);
 
@@ -326,7 +278,7 @@ void CometWritePercolator::PrintPercolatorSearchHit(int iWhichQuery,
    else
       fprintf(fpout, "%c.%s.%c\t", pOutput[iWhichResult].cPrevAA, pOutput[iWhichResult].szPeptide, pOutput[iWhichResult].cNextAA);
 
-   std::vector<string>::iterator it;
+   std::vector<string>::const_iterator it;
 
    bool bPrintTab = false;
    if (iPrintTargetDecoy != 2)  // if not decoy only, print target proteins

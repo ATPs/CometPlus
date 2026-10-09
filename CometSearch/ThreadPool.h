@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,221 +15,121 @@
 
 #ifndef _THREAD_POOL_H_
 #define _THREAD_POOL_H_
-#include <iostream>
 
-//#include "Threading.h"
-//#include <mutex>
-//#include <condition_variable>
-#include <deque>
-#include <vector>
+#include "BS_thread_pool.hpp"
 #include <functional>
+#include <stdexcept>
 #include <chrono>
 #include <thread>
-
-#ifdef TPP_WIN32THREADS
-#define _WIN32
-#endif
+#include <iostream>
+#include <string>
 
 #ifdef _WIN32
-//#include <winsock2.h>
 #include <windows.h>
-#include <process.h>
 #else
 #include <unistd.h>
-#endif
-
-#ifndef _WIN32
-#include <pthread.h>
 #include <sched.h>
 #endif
 
-#define VERBOSE 0
-using namespace std;
-
-class  thpldata
-{
-public:
-   thpldata() : thread_no(0), tp(nullptr) {};
-   void setThreadNum(int i)
-   {
-      thread_no = i;
-   }
-
-   int thread_no;
-   void* tp;
-};
-
-#ifdef _WIN32
-unsigned int  threadStart(void* ptr);
-#else
-void* threadStart(void* ptr);
-#endif
-
+// Wrapper class to maintain API compatibility with existing code
 class ThreadPool
 {
 public:
+   // Callback type for reporting task failures to the application error system.
+   // Set via setErrorHandler() so that doJob() can propagate exceptions without
+   // needing to #include CometStatus.h (which would create a circular include
+   // through Common.h -> ThreadPool.h -> CometStatus.h -> Common.h).
+   using ErrorHandler = std::function<void(const std::string&)>;
 
-   ThreadPool() : shutdown_(false)
+   ThreadPool() : pool_(nullptr), thread_count_(0)
    {
-      running_count_ = 0;
-#ifdef _WIN32
-      lock_ = CreateMutex(NULL, FALSE, NULL);
-      if (lock_ == NULL)
-      {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
-      }
-      countlock_ = CreateMutex(NULL, FALSE, NULL);
-      if (countlock_ == NULL)
-      {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
-      }
-#else
-      pthread_mutex_init(&lock_, NULL);
-      pthread_mutex_init(&countlock_, NULL);
-#endif
    }
 
-   ThreadPool(int threads) : shutdown_(false)
+   ThreadPool(int threads) : pool_(nullptr), thread_count_(0)
    {
-      running_count_ = 0;
-#ifdef _WIN32
-      lock_ = CreateMutex(NULL, FALSE, NULL);
-      if (lock_ == NULL)
-      {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
-      }
-      countlock_ = CreateMutex(NULL, FALSE, NULL);
-      if (countlock_ == NULL)
-      {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
-      }
-#else
-      pthread_mutex_init(&lock_, NULL);
-      pthread_mutex_init(&countlock_, NULL);
-#endif
-      threads_.reserve(threads);
       fillPool(threads);
    }
 
+   // Delete copy and move operations to prevent dangling pointer in jobs_proxy
    ThreadPool(const ThreadPool&) = delete;
    ThreadPool& operator=(const ThreadPool&) = delete;
    ThreadPool(ThreadPool&&) = delete;
    ThreadPool& operator=(ThreadPool&&) = delete;
 
+   /// @brief Register a callback invoked when a task throws an exception.
+   /// Typically set once after construction:
+   ///   tp->setErrorHandler([](const std::string& msg) {
+   ///       g_cometStatus.SetStatus(CometResult_Failed, msg);
+   ///   });
+   void setErrorHandler(ErrorHandler handler)
+   {
+      errorHandler_ = std::move(handler);
+   }
+
+   /// @brief Initialize the thread pool with the specified number of threads.
+   /// @param threads Must be >= 1. If <= 0, g_staticParams.options.iNumThreads was not set
+   ///        correctly by InitializeStaticParams(); throws std::invalid_argument.
    void fillPool(int threads)
    {
-
-#ifdef _WIN32
-      lock_ = CreateMutex(NULL, FALSE, NULL);
-
-      if (lock_ == NULL)
+      if (threads <= 0)
       {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
+         throw std::invalid_argument(
+            "fillPool() called with invalid thread count " + std::to_string(threads)
+            + ". iNumThreads must be >= 1 after InitializeStaticParams().");
       }
-      countlock_ = CreateMutex(NULL, FALSE, NULL);
 
-      if (countlock_ == NULL)
+      // Guard against calling fillPool when pool is already initialized.
+      // Drain existing pool first to avoid silently dropping in-flight tasks.
+      if (pool_)
       {
-         printf("CreateMutex error: %d\n", (int)GetLastError());
-         exit(1);
+         drainPool();
       }
-#else
-      pthread_mutex_init(&lock_, NULL);
-      pthread_mutex_init(&countlock_, NULL);
-#endif
 
-#ifdef _WIN32
-      HANDLE *pHandle = new HANDLE[threads];
-#else
-      pthread_t *pHandle = new pthread_t[threads];
-#endif
-      thpldata* data = NULL;
-      
-      threads_.reserve (threads);
-      data_.reserve(threads);
-      
-      for (int i = 0; i < threads; ++i)
-      {
-         data = new thpldata();
-         data->setThreadNum(i);
-         data->tp = this;
-         data_.push_back(data);
-
-         this->LOCK(&this->lock_);
-         threads_.push_back(pHandle[i]);
-         this->UNLOCK(&this->lock_);
-#ifdef _WIN32
-         threads_[i] = (HANDLE)_beginthreadex(0, 0, (_beginthreadex_proc_type) &threadStart, (void*) data_[i], 0,NULL);
-#else
-         pthread_create(&threads_[i], NULL, threadStart, (void*) data_[i]);
-#endif
-      }
+      thread_count_ = static_cast<size_t>(threads);
+      pool_ = std::make_unique<BS::thread_pool<>>(threads);
    }
 
+   /// @brief Wait for all currently queued and running tasks to complete
+   /// @throws std::logic_error if called before fillPool()
    void wait_on_threads()
    {
-      std::function <void (void)> job;
-      while(haveJob())
+      if (!pool_)
       {
-         this->LOCK(&this->lock_);
-
-         if (this->jobs_.empty () || this->running_count_ < (int) this->threads_.size() )
-         {
-            this->UNLOCK(&this->lock_);
-            // When threads are still busy and no jobs to do wait ...
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif    
-         }
-         else
-         {
-            // Threads are busy but there are jobs to do
-            //std::cerr << "Thread " << i << " does a job" << std::endl;
-            //int sz1 = this->jobs_.size();
-            job = std::move (this->jobs_.front ());
-            this->jobs_.pop_front();
-            //int sz2 = this->jobs_.size();
-
-            //if (!did_job)
-            // this->running_count_ ++;
-
-            this->UNLOCK(&this->lock_);
-            // Do the job without holding any locks
-            try
-            {
-               job();
-               //did_job = true;
-            }
-            catch (std::exception& e)
-            {
-               cerr << "WARNING: running job exception ... " << e.what() << " ... exiting ... " <<  endl;
-               return;
-            }
-         }
+         throw std::logic_error("ThreadPool::wait_on_threads() called before fillPool()");
       }
+      pool_->wait();
    }
 
+   /// @brief Wait until at least one thread becomes available (uses progressive backoff)
+   /// @throws std::logic_error if called before fillPool()
    void wait_for_available_thread()
    {
+      if (!pool_)
+      {
+         throw std::logic_error("ThreadPool::wait_for_available_thread() called before fillPool()");
+      }
+
+      // Wait until at least one thread is available
+      // Use progressive backoff to reduce CPU usage:
+      // 1. Yield a few times (low latency, low cost)
+      // 2. Then sleep with increasing duration (reduces CPU burn)
       static constexpr int MAX_YIELD_ATTEMPTS = 10;
       static constexpr int MAX_SHORT_SLEEP_ATTEMPTS = 20;
       static constexpr int MAX_BACKOFF_LEVEL = MAX_YIELD_ATTEMPTS + MAX_SHORT_SLEEP_ATTEMPTS;
       int attempts = 0;
 
-      this->LOCK(&countlock_);
-      while(data_.size() > 0 && running_count_ >= (int)data_.size())
+      // P10: get_tasks_running() alone only counts tasks currently executing, not ones
+      // already queued but not yet picked up -- a caller submitting jobs faster than
+      // threads can drain them could keep seeing "a thread is running, not all of them"
+      // and never actually throttle, letting the internal queue grow unbounded despite
+      // calling this between submissions specifically to prevent that. get_tasks_total()
+      // (running + queued) is what "is there room for one more without growing the
+      // backlog past thread_count" actually means.
+      while (pool_->get_tasks_total() >= pool_->get_thread_count())
       {
-         this->UNLOCK(&countlock_);
-
          if (attempts < MAX_YIELD_ATTEMPTS)
          {
+            // Fast path: just yield to other threads
 #ifdef _WIN32
             SwitchToThread();
 #else
@@ -238,95 +138,104 @@ public:
          }
          else if (attempts < MAX_BACKOFF_LEVEL)
          {
+            // Medium path: short sleep (1ms)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
          }
          else
          {
+            // Long wait path: longer sleep (5ms) to avoid burning CPU
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
          }
-
          attempts++;
-         this->LOCK(&countlock_);
       }
-      this->UNLOCK(&countlock_);
    }
 
    void drainPool()
    {
-      shutdown_ = true;
-      for (size_t i =0 ; i < data_.size(); i++)
+      // BS::thread_pool destructor handles cleanup
+      pool_.reset();
+      thread_count_ = 0;
+   }
+
+   ~ThreadPool()
+   {
+      drainPool();
+   }
+
+   /// @brief Submit a task to the thread pool
+   /// @param func Function to execute in the thread pool
+   /// @throws std::logic_error if called before fillPool()
+   void doJob(std::function<void(void)> func)
+   {
+      if (!pool_)
       {
-#ifdef _WIN32
-         WaitForSingleObject(threads_[i],INFINITE);
-#else
-         void* ignore = 0;
-         pthread_join(threads_[i],&ignore);
-#endif
+         throw std::logic_error("ThreadPool::doJob() called before fillPool() - work would be silently dropped");
       }
-      
-      if (data_.size()) delete data_[0];
-      data_.clear();
 
-#ifdef _WIN32
-      CloseHandle(lock_);
-      CloseHandle(countlock_);
-#else
-      pthread_mutex_destroy(&lock_);
-      pthread_mutex_destroy(&countlock_);
-#endif   
+      // Capture the error handler by value so the lambda is self-contained.
+      // If no handler was set, exceptions are still logged to stderr.
+      ErrorHandler handler = errorHandler_;
+
+      auto wrapped_func = [func = std::move(func), handler = std::move(handler)]() {
+         try
+         {
+            func();
+         }
+         catch (const std::exception& e)
+         {
+            std::string strErrorMsg = " Error: Exception in thread pool task: "
+               + std::string(e.what()) + "\n";
+            std::cerr << strErrorMsg;
+            if (handler)
+               handler(strErrorMsg);
+         }
+         catch (...)
+         {
+            std::string strErrorMsg = " Error: Unknown exception in thread pool task\n";
+            std::cerr << strErrorMsg;
+            if (handler)
+               handler(strErrorMsg);
+         }
+         };
+
+      pool_->detach_task(std::move(wrapped_func));
    }
 
-   ~ThreadPool ()
+   /// @brief Check if the thread pool has been initialized
+   /// @return true if fillPool() has been called, false otherwise
+   bool is_initialized() const
    {
-     drainPool();
+      return pool_ != nullptr;
    }
 
-   void doJob (std::function <void (void)> func)
+   /// @brief Get the number of threads in the pool
+   /// @return Number of threads, or 0 if not initialized
+   size_t get_thread_count() const
    {
-      // Place a job on the queu and unblock a thread
-
-      this->LOCK(&lock_);
-      jobs_.emplace_back (std::move (func));
-      this->UNLOCK(&lock_);
+      return thread_count_;
    }
 
-   void incrementRunningCount()
+   /// @brief Get the number of tasks currently running
+   /// @return Number of running tasks, or 0 if not initialized
+   size_t get_tasks_running() const
    {
-      this->LOCK(&countlock_);
-      running_count_++;
-      this->UNLOCK(&countlock_);
-   }
-
-   void decrementRunningCount()
-   {
-      this->LOCK(&countlock_);
-      running_count_--;
-      this->UNLOCK(&countlock_);
-   }
-
-   bool haveJob()
-   {
-     //return !jobs_.empty() || (running_count_ > 0);
-     bool rtn;
-      this->LOCK(&lock_);
-      this->LOCK(&countlock_);
-      rtn = !jobs_.empty() || running_count_;
-      this->UNLOCK(&countlock_);
-      this->UNLOCK(&lock_);
-
-      return rtn;
+      if (!pool_)
+      {
+         return 0;
+      }
+      return pool_->get_tasks_running();
    }
 
    int getAvailableThreads(int user)
    {
-      //Borrowed from Comet
+      // Borrowed from original Comet implementation
       int iNumCPUCores;
 #ifdef _WIN32
       SYSTEM_INFO sysinfo;
-      GetSystemInfo( &sysinfo );
+      GetSystemInfo(&sysinfo);
       iNumCPUCores = sysinfo.dwNumberOfProcessors;
 #else
-      iNumCPUCores= sysconf( _SC_NPROCESSORS_ONLN );
+      iNumCPUCores = sysconf(_SC_NPROCESSORS_ONLN);
 #endif
 
       iNumCPUCores += user;
@@ -336,138 +245,33 @@ public:
       return iNumCPUCores;
    }
 
-#ifdef _WIN32
-   void LOCK(HANDLE* mutex)
+   // Expose jobs_ member to maintain compatibility with code that checks queue size
+   struct jobs_proxy
    {
-      WaitForSingleObject( *mutex, INFINITE);
-   }
+      jobs_proxy(ThreadPool* tp) : tp_(tp) {}
 
-   void UNLOCK(HANDLE* mutex)
-   {
-      ReleaseMutex( *mutex );
-   }
-#else
-   void LOCK(pthread_mutex_t* mutex)
-   {
-      pthread_mutex_lock( &*mutex );
-   }
+      size_t size() const
+      {
+         if (!tp_ || !tp_->pool_)
+            return 0;
+         return tp_->pool_->get_tasks_queued();
+      }
 
-   void UNLOCK(pthread_mutex_t* mutex)
-   {
-      pthread_mutex_unlock( &*mutex );
-   }
-#endif
+      bool empty() const
+      {
+         return size() == 0;
+      }
 
-   int running_count_;
-   bool shutdown_;
-   std::deque <std::function <void (void)>> jobs_;
+   private:
+      ThreadPool* tp_;
+   };
 
-   vector<thpldata*> data_;
+   jobs_proxy jobs_{ this };
 
-#ifdef _WIN32
-   HANDLE lock_;
-   HANDLE countlock_;
-
-   std::vector<HANDLE> threads_;
-#else
-   pthread_mutex_t lock_;
-   pthread_mutex_t countlock_;
-
-   std::vector<pthread_t> threads_;
-#endif
-
+private:
+   std::unique_ptr<BS::thread_pool<>> pool_;
+   size_t thread_count_;  // Changed from int to size_t for consistency
+   ErrorHandler errorHandler_;  // Optional callback for propagating task errors
 };
-
-
-#ifdef _WIN32
-inline unsigned int  threadStart(LPVOID ptr)
-#else
-inline void* threadStart(void* ptr)
-#endif
-{
-   std::function <void (void)> job;
-
-   thpldata* data = (thpldata *) ptr;
-   int i = data->thread_no;
-   ThreadPool* tp = (ThreadPool*)data->tp;
-   bool did_job = false;
-   while (1)
-   {
-      tp->LOCK(&tp->lock_);
-
-      while (! tp->shutdown_ && tp->jobs_.empty())
-      {
-         tp->UNLOCK(&tp->lock_);
-
-#ifdef _WIN32
-         SwitchToThread();
-#else
-         sched_yield();
-#endif
-         tp->LOCK(&tp->lock_);
-         if (tp->threads_.size() == 0)
-         {
-            tp->UNLOCK(&tp->lock_);
-
-#ifdef _WIN32
-            return 1;
-#else
-            return NULL;
-#endif
-         }
-    
-         //sleep some before reacquiring lock
-         //Threading::ThreadSleep(100);
-         if  (did_job)
-         {
-            tp->decrementRunningCount();
-            did_job = false;
-         }
-      }
-      
-      if (tp->jobs_.empty ())
-      {
-         // No jobs to do and we are shutting down
-         if (VERBOSE)
-            std::cerr << "Thread " << i << " terminates" << std::endl;
-
-         tp->UNLOCK(&tp->lock_);
-#ifdef _WIN32
-         return 1;
-#else
-         return NULL;
-#endif
-         break;
-      }
-      else
-      {
-         //std::cerr << "Thread " << i << " does a job" << std::endl;
-         job = std::move (tp->jobs_.front ());
-         tp->jobs_.pop_front();
-
-         if (!did_job)
-            tp->incrementRunningCount();
-
-         tp->UNLOCK(&tp->lock_);
-         // Do the job without holding any locks
-         try
-         {
-            job();
-            did_job = true;
-         }
-         catch (std::exception& e)
-         {
-            cerr << "WARNING: running job exception ... " << e.what() << " ... exiting ... " <<  endl;
-#ifdef _WIN32
-            return 1;
-#else
-            return NULL;
-#endif
-            break;
-         }
-      }
-   }
-}
-
 
 #endif // _THREAD_POOL_H_

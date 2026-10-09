@@ -12,8 +12,9 @@ HDF5_DIR ?=
 HDF5_LIB_C ?= $(HDF5_DIR)/lib/libhdf5.a
 HDF5_LIB_CPP ?= $(HDF5_DIR)/lib/libhdf5_cpp.a
 
-C = gcc
-CC = g++
+C ?= gcc
+CC ?= $(C)
+CXX ?= g++
 
 CFLAGS = -O3 -std=c++11
 SLFLAGS = -shared -fPIC -g
@@ -160,10 +161,10 @@ mstoolkit : $(MSTOOLKIT_DST) $(MSTOOLKIT_DSO)
 
 $(MSTOOLKIT_DST) : | $(BUILD_DIR)/
 $(MSTOOLKIT_DST) : $(MSTOOLKIT_DSTDIR)%.o : $(MSTOOLKIT_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
+	$(CXX) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
 
 $(MSTOOLKIT_DSO) : $(MSTOOLKIT_DSTDIR)%.lo : $(MSTOOLKIT_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS) $< -c -o $@
+	$(CXX) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS) $< -c -o $@
 	
 mstoolkit-clean :
 	rm -rf $(MSTOOLKIT_DST) $(MSTOOLKIT_DSO)
@@ -190,10 +191,10 @@ mzparser : $(MZPARSER_DST) $(MZPARSER_DSO)
 	
 $(MZPARSER_DST) : | $(BUILD_DIR)/
 $(MZPARSER_DST) : $(MZPARSER_DSTDIR)%.o : $(MZPARSER_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
+	$(CXX) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
 	
 $(MZPARSER_DSO) : $(MZPARSER_DSTDIR)%.lo : $(MZPARSER_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS)  $< -c -o $@
+	$(CXX) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS)  $< -c -o $@
 	
 mzparser-clean :
 	rm -rf $(MZPARSER_DST) $(MZPARSER_DSO)

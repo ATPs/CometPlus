@@ -326,7 +326,7 @@ bool CometPlusReadProteinSetsForContext(FILE* fp,
             + std::to_string((long long)lOffset) + " in \"" + ctx.sPath + "\".\n";
          return false;
       }
-      szProteinName[500] = '\0';
+      szProteinName[WIDTH_REFERENCE - 1] = '\0';
 
       int iGlobalId = (int)g_vCometPlusGlobalProteinNames.size();
       g_vCometPlusGlobalProteinNames.push_back(szProteinName);

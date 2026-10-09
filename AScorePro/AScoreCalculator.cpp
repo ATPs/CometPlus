@@ -25,13 +25,12 @@ namespace AScoreProCpp
       return options_;
    }
 
-   AScoreOutput AScoreCalculator::Run(Peptide& peptide, const Scan& inputScan)
+   AScoreOutput AScoreCalculator::Run(Peptide& peptide, Scan scan)
    {
       AScoreOutput output;
       output.options = options_; // Using copy constructor
 
-      // Clone the input scan and set precursor m/z
-      Scan scan = inputScan;
+      // Set precursor m/z on our own copy of the scan
       if (!scan.getPrecursors().empty())
       {
          scan.getPrecursors()[0].setMz(peptide.getPrecursorMz());
@@ -134,26 +133,58 @@ namespace AScoreProCpp
       std::vector<Peptide> peptides;
       MOBScore scoring = MOBScore(options_);
 
+      const auto& peptideFilter = options_.getPeptideFilter();
+
       for (; !peptideGenerator->atEnd() && peptides.size() < static_cast<size_t>(options_.getMaxPeptides()); peptideGenerator->next())
       {
-         auto ions = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
          Peptide p = peptideGenerator->getPeptide();
+
+         // Comet addition: skip peptidoforms the caller rules out (position-restricted mods)
+         // before scoring, so they are neither ranked nor used as site-scoring alternatives.
+         if (peptideFilter && !peptideFilter(p))
+            continue;
+
+         const auto& ions = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
          p.setScore(scoring.score(p, ions, scan, output));
          peptides.push_back(p);
       }
 
-      // Sort by score. Prefer original sequence if tied.
+      // Sort by score, descending. On an exact tie, prefer whichever candidate
+      // matches the original (pre-AScore) site placement Comet passed in, so
+      // an ambiguous site stays stable instead of being silently reassigned,
+      // and the choice is grounded in candidate content rather than in
+      // whatever order the peptide generator happened to enumerate
+      // combinations -- which is not itself guaranteed stable across
+      // otherwise-equivalent call contexts (e.g. batch vs. RTS).
+      //
+      // The previous comparator was not a valid strict-weak-ordering: on a
+      // tie it returned "a.toString() == b.toString() ? 1 : 0", which is true
+      // in both directions when a and b are the same peptide (violating
+      // asymmetry) and false in both directions for two genuinely different,
+      // equal-scoring peptides -- leaving std::sort's actual outcome for that
+      // case entirely dependent on generator enumeration order and
+      // std::sort's internal partitioning, not a deliberate rule. It also
+      // never referenced `original` despite the "prefer original sequence"
+      // comment describing the intent.
       struct PeptideScoreComparer
       {
          const Peptide& original;
          explicit PeptideScoreComparer(const Peptide& orig) : original(orig) {}
          bool operator()(const Peptide& a, const Peptide& b) const
          {
-            if (a.getScore() == b.getScore())
-            {
-               return a.toString() == b.toString() ? 1 : 0;
-            }
-            return a.getScore() > b.getScore();
+            if (a.getScore() != b.getScore())
+               return a.getScore() > b.getScore();
+
+            bool bAIsOriginal = (a.toString() == original.toString());
+            bool bBIsOriginal = (b.toString() == original.toString());
+
+            if (bAIsOriginal != bBIsOriginal)
+               return bAIsOriginal;
+
+            // Neither candidate matches the seed placement: fall back to a
+            // canonical, content-only order so the result no longer depends
+            // on enumeration order at all.
+            return a.toString() < b.toString();
          }
       };
 
@@ -206,10 +237,10 @@ namespace AScoreProCpp
 
                // Calculate site-determining ions
                peptideGenerator->setIndex(currentPeptide.getGeneratorIndex());
-               auto ions1 = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
+               const auto& ions1 = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
 
                peptideGenerator->setIndex(next.getGeneratorIndex());
-               auto ions2 = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
+               const auto& ions2 = peptideGenerator->getMassList(options_.getIonSeries(), fragmentChargeMax, minMz, maxMz);
 
                // Score the site determining ions
                auto siteIons = SiteIons::Filter(ions1, ions2);

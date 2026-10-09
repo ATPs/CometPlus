@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,6 +27,7 @@
 #include "CometStatus.h"
 #include "ThreadPool.h"
 #include <algorithm>
+#include <unordered_set>
 #include <bitset>
 #include <cstdio>
 #include <cstring>
@@ -38,21 +39,15 @@
 struct SearchThreadData
 {
    sDBEntry dbEntry;
-   bool* pbSearchMemoryPool;
    ThreadPool* tp;
+   const vector<Query*>* pQueries;
 
-   SearchThreadData() = default;
-   SearchThreadData(const sDBEntry& dbEntry_in)
-      : dbEntry(dbEntry_in), pbSearchMemoryPool(nullptr), tp(nullptr) {
+   SearchThreadData(const sDBEntry& dbEntry_in, const vector<Query*>* pQueries_in)
+      : dbEntry(dbEntry_in), tp(nullptr), pQueries(pQueries_in) {
    }
 
    ~SearchThreadData()
    {
-      if (pbSearchMemoryPool)
-      {
-         *pbSearchMemoryPool = false;
-         pbSearchMemoryPool = nullptr;
-      }
       dbEntry.vectorPeffMod.clear();
       dbEntry.vectorPeffVariantSimple.clear();
    }
@@ -67,24 +62,60 @@ public:
    static bool AllocateMemory(int maxNumThreads);
    static bool DeallocateMemory(int maxNumThreads);
 
+   static bool InitializeMassesFromPeptideIndex();
+
+   // Ensures the peptide index (g_vRawPeptides, g_dbIndexVariants, g_pvProteinsList,
+   // protein name cache)
+   // and its associated fragment/parent masses are loaded exactly once. Shared by
+   // both the thread-local RTS path (RunSearch(Query*)) and the batch PI_DB path
+   // (SearchPeptideIndex(ThreadPool*, vector<Query*>&)) so the guard logic isn't
+   // duplicated between them. bIsRTS distinguishes which of those two callers
+   // this is, and is forwarded to CometPeptideIndex::ReadPeptideIndex().
+   static bool EnsurePeptideIndexLoaded(bool bIsRTS);
+
    static bool RunSearch(int iPercentStart,
                          int iPercentEnd,
-                         ThreadPool* tp);
-   static bool RunSearch(ThreadPool* tp);
+                         ThreadPool* tp,
+                         vector<Query*>& queries);
+
+   // Task 1.3: Thread-local overload: searches a caller-owned Query* without
+   // touching g_pvQuery.  Allocates its own pbDuplFragment scratch buffer.
+   // FI_DB/PI_DB only, by design -- FASTA_DB always fails here; see this
+   // function's own comment in CometSearch.cpp.
+   static bool RunSearch(Query* pQuery);
+
+   // Fused batch FI_DB/PI_DB overload: skips AcquirePoolSlot by using a
+   // pre-assigned duplicate-fragment slot.  Caller guarantees iSlot is in
+   // [0, iNumThreads).  Dispatches to SearchFragmentIndex or SearchPeptideIndex
+   // based on g_staticParams.iDbType.
+   static bool RunSearch(Query* pQuery, int iSlot);
+
    static bool RunSpecLibSearch(int iPercentStart,
                                 int iPercentEnd,
-                                ThreadPool* tp);
-   static bool RunSpecLibSearch(ThreadPool* tp);
+                                ThreadPool* tp,
+                                vector<Query*>& queries);
    static bool RunMS1Search(ThreadPool* tp,
                             double dRT,
                             double dMaxMS1RTDiff,
                             const double dMaxSpecLibRT,
-                            const double dMaxQueryRT);
+                            const double dMaxQueryRT,
+                            vector<QueryMS1*>& ms1Queries);
+   // Thread-local overload: searches a caller-owned QueryMS1* against read-only g_vSpecLib.
+   // No global mutable state accessed.
+   static bool RunMS1Search(QueryMS1* pQueryMS1,
+                            double dRT,
+                            double dMaxMS1RTDiff,
+                            const double dMaxSpecLibRT,
+                            const double dMaxQueryRT,
+                            vector<CometScoresMS1>& scores);
 
    static void SearchThreadProc(SearchThreadData* pSearchThreadData,
                                 ThreadPool* tp);
 
-   bool DoSearch(sDBEntry dbe, bool* pbDuplFragment);
+   // P6: dbe is a reference to the caller's (SearchThreadProc's) own SearchThreadData::dbEntry,
+   // which is already a per-thread owned copy and stable for this call's whole duration --
+   // no need for DoSearch to make its own second copy just to read/pass it onward.
+   bool DoSearch(sDBEntry& dbe, bool* pbDuplFragment, const vector<Query*>& queries);
 
    // Performance: Mark as const where possible
    bool CheckEnzymeTermini(const char* szProteinSeq,
@@ -98,8 +129,32 @@ public:
    int BinarySearchMass(int start,
                         int end,
                         double dCalcPepMass) const;
-   static bool CheckMassMatch(size_t iWhichQuery,
-                              double dCalcPepMass);
+   bool CheckMassMatch(size_t iWhichQuery,
+                       double dCalcPepMass);
+   // Task 1.2: Thread-local overload accepting Query* directly. dTolWiden (default 0.0 =
+   // exact) widens every tolerance window by that many Da per side -- used only by
+   // SearchPeptideIndex()'s quantized-mass prefilter (docs/20260827_PI_memory.md Phase 2).
+   static bool CheckMassMatch(Query* pQuery,
+                              double dCalcPepMass,
+                              double dTolWiden = 0.0);
+
+   // Pseudo-reverse szPeptide[0..iLen) into szDecoy (NUL-terminated), keeping the
+   // enzyme-side terminal residue fixed per enzymeInformation.iSearchEnzymeOffSet (1:
+   // last residue fixed, ABCDEK -> EDCBAK; otherwise first residue fixed, ABCDEK ->
+   // AKEDCB), and permute the per-residue variable-mod site array the same way so every
+   // mod travels with its residue. piSites/piSitesDecoy are iLen+2 ints (peptide N-term
+   // at [iLen], C-term at [iLen+1], both copied through unchanged) and may both be NULL.
+   // szDecoy needs iLen+1 bytes; the outputs must not alias the inputs. Shared by PI_DB's
+   // AnalyzePeptideIndex() (score-time reversal) and FI_DB's fragment-index build/search
+   // (docs/20260914_FI_internal_decoys.md Section 4.2). The three FASTA-path reversals in
+   // SearchForPeptides()/CalcVarModIons() keep their own flanking-residue-in-string layout.
+   static void PseudoReversePeptide(const char* szPeptide,
+                                    int iLen,
+                                    const int* piSites,
+                                    char* szDecoy,
+                                    int* piSitesDecoy);
+
+   bool SearchPeptideIndex(ThreadPool* tp, vector<Query*>& queries);
 
    struct ProteinInfo
    {
@@ -133,8 +188,8 @@ private:
                               vector<OBOStruct>& vectorPeffOBO);
    static size_t BinarySearchIndexMass(size_t start,
                                        size_t end,
-                                       double dQueryMass,
-                                       unsigned int *uiFragmentMass);
+                                       unsigned int uiKeyLow,
+                                       unsigned int uiWhichBin);
    void SubtractVarMods(int *piVarModCounts,
                         int cResidue,
                         int iResiduePosition);
@@ -171,12 +226,16 @@ private:
                            int iFoundVariableMod,
                            double dCalcPepMass,
                            bool bDecoyPep,
-                           size_t iWhichQuery,
+                           Query* pQuery,
                            int iLenPeptide,
                            int *piVarModSites,
                            struct sDBEntry *dbe,
-                           unsigned int uiBinnedIonMasses[MAX_FRAGMENT_CHARGE+1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][FRAGINDEX_VMODS+2],
-                           unsigned int uiBinnedPrecursorNL[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE],
+                           unsigned int uiBinnedIonMasses[MAX_FRAGMENT_CHARGE+1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS+2],
+                           // +1 like uiBinnedIonMasses above: charge states are 1-indexed and
+                           // max_precursor_charge is explicitly allowed up to MAX_PRECURSOR_CHARGE
+                           // (CometSearchManager.cpp's clamp), so index MAX_PRECURSOR_CHARGE itself
+                           // must be valid, not one past the end.
+                           unsigned int uiBinnedPrecursorNL[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE+1],
                            int iNumMatchedFragmentIons);
 /*
    static double GetFragmentIonMass(int iWhichIonSeries,
@@ -207,7 +266,19 @@ private:
                      bool bStoreSeparateDecoy,
                      int *piVarModSites,
                      struct sDBEntry *dbe);
-   static void StorePeptideI(size_t iWhichQuery,
+   // Indexed-search (PI_DB/FI_DB) analog of CheckDuplicate(): if a candidate's
+   // peptide sequence (and mod state) already matches an existing pQuery->_pResults[]
+   // entry, attach this candidate's protein bucket to that entry (mirroring
+   // CheckDuplicate()'s pWhichProtein/pWhichDecoyProtein merge) instead of letting
+   // StorePeptideI() create a second, separate row for the same peptide.
+   static bool CheckDuplicateI(Query* pQuery,
+                               int iStartPos,
+                               int iEndPos,
+                               bool bDecoyPep,
+                               char *szProteinSeq,
+                               int *piVarModSites,
+                               struct sDBEntry *dbe);
+   static void StorePeptideI(Query* pQuery,
                              int iStartPos,
                              int iEndPos,
                              int iFoundVariableMod,
@@ -249,34 +320,66 @@ private:
                        double dCalcPepMass,
                        int iLenPeptide,
                        struct sDBEntry* dbe);
-   static void SearchFragmentIndex(size_t iWhichQuery,
-                                   ThreadPool* tp);
-   bool SearchPeptideIndex(ThreadPool* tp);
-   bool SearchPeptideIndexMulti(ThreadPool* tp);
-   void AnalyzePeptideIndex(int iWhichQuery,
-                            DBIndex sDBI,
-                            bool *pbDuplFragment,
-                            struct sDBEntry *dbe);
-   bool SearchForPeptides(struct sDBEntry dbe,
+   
+   // P10: iSlot selects this thread's pool-backed uiBinnedIonMasses/uiBinnedPrecursorNL
+   // scratch buffers instead of declaring the ~143 KB array on the stack on every call
+   // (mirrors AnalyzePeptideIndex's identical pattern below).
+   static void SearchFragmentIndex(Query* pQuery,
+                                   bool* pbDuplFragment,
+                                   int iSlot);
+
+   // Thread-local overload: searches a caller-owned Query* against the
+   // read-only g_dbIndexVariants. Does not access g_pvQuery. iSlot identifies the
+   // caller's claimed SearchMemoryPool slot, used to fetch the thread-local
+   // PI_DB ion-mass/precursor-NL scratch buffers (see AnalyzePeptideIndex).
+   static void SearchPeptideIndex(Query* pQuery, bool* pbDuplFragment, int iSlot);
+
+   // Thread-local overload accepting Query* directly. iSlot selects this
+   // thread's pool-backed uiBinnedIonMasses/uiBinnedPrecursorNL (and decoy
+   // counterparts) scratch buffers instead of declaring them on the stack.
+   static void AnalyzePeptideIndex(Query* pQuery,
+                                   const DBIndex& sDBI,
+                                   bool* pbDuplFragment,
+                                   struct sDBEntry* dbe,
+                                   int iSlot);
+
+   // P6: dbe taken by reference, not by value -- DoSearch calls this up to twice per
+   // protein (once for the full sequence, once more for the N-term-Met-clipped variant),
+   // and a fresh sDBEntry copy (full sequence string + all PEFF vectors) on every call was
+   // pure overhead layered on top of DoSearch's own copy. The one-time PEFF-vector sort
+   // below now guards on is_sorted() so the second call doesn't redundantly re-sort what
+   // the first call already sorted on this same dbe.
+   bool SearchForPeptides(struct sDBEntry& dbe,
                           char* szProteinSeq,
                           int iNtermPeptideOnly,  // used in clipped methionine sequence
                           bool* pbDuplFragment);
-   void SearchForVariants(struct sDBEntry dbe,
+   void SearchForVariants(struct sDBEntry& dbe,
                           char* szProteinSeq,
                           bool* pbDuplFragment);
+   void CompoundModSearch(char *szProteinSeq,
+                          int iStartPos,
+                          int iEndPos,
+                          int *piVarModSites,
+                          bool *pbDuplFragment,
+                          struct sDBEntry *dbe);
    bool TranslateNA2AA(int* frame,
                        int iDirection,
                        char* sDNASequence);
-   static void SearchMS1Library(size_t iWhichMS1Query,
+   static void SearchMS1Library(QueryMS1* pMS1Query,
                                 const int iWhichThread,
                                 const double dRT,
                                 const double dMaxMS1RTDiff,
                                 const double dMaxSpecLibRT,
                                 const double dMaxQueryRT,
                                 ThreadPool* tp);
+protected:
+   // protected (rather than private) so unit tests can exercise codon
+   // translation via a thin public wrapper in a derived test fixture.
    char GetAA(int i,
               int iDirection,
               char* sDNASequence);
+
+private:
 
    struct VarModStat
    {
@@ -329,11 +432,21 @@ private:
 
    unsigned int       _uiBinnedIonMasses[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2];   // +2 for two fragment NL series
    unsigned int       _uiBinnedIonMassesDecoy[MAX_FRAGMENT_CHARGE + 1][NUM_ION_SERIES][MAX_PEPTIDE_LEN][VMODS + 2];
-   unsigned int       _uiBinnedPrecursorNL[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE];
-   unsigned int       _uiBinnedPrecursorNLDecoy[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE];
+   // +1: charge states are 1-indexed and max_precursor_charge is explicitly allowed up to
+   // MAX_PRECURSOR_CHARGE (CometSearchManager.cpp's clamp), so index MAX_PRECURSOR_CHARGE
+   // itself must be a valid slot, not one past the end -- matches _uiBinnedIonMasses's own
+   // MAX_FRAGMENT_CHARGE + 1 convention above.
+   unsigned int       _uiBinnedPrecursorNL[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1];
+   unsigned int       _uiBinnedPrecursorNLDecoy[MAX_PRECURSOR_NL_SIZE][MAX_PRECURSOR_CHARGE + 1];
 
-   static bool *_pbSearchMemoryPool;    // Pool of memory to be shared by search threads
+   static int  AcquirePoolSlot();       // Spin-wait for a free slot; returns index or -1 on timeout
+
    static bool **_ppbDuplFragmentArr;   // Number of arrays equals number of threads
+
+   int _iSlot = -1;                     // pool slot index; set by SearchThreadProc before DoSearch
+   const vector<Query*>* _pQueries = nullptr;  // batch query list; set before FASTA/PI search
+   std::unordered_set<uint64_t>    _seenShort;  // per-protein dedup for len <= 12 (bFastPlainPeptideIdx)
+   std::unordered_set<std::string> _seenLong;   // per-protein dedup for len > 12 (bFastPlainPeptideIdx)
 };
 
 #endif // _COMETSEARCH_H_

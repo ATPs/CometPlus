@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,8 @@ public:
    static void WritePepXML(FILE *fpout,
                            FILE *fpoutd,
                            FILE *fpdb,
-                           int iNumSpectraSearched);
+                           int iNumSpectraSearched,
+                           const vector<Query*>& queries);
 
    static void WritePepXMLEndTags(FILE *fpout);
 
@@ -47,14 +48,16 @@ private:
                             int iPrintTargetDecoy,
                             FILE *fpOut,
                             FILE *fpdb,
-                            int iNumSpectraSearched);
+                            int iNumSpectraSearched,
+                            const vector<Query*>& queries);
 
    static void PrintPepXMLSearchHit(int iWhichQuery,
                                     int iWhichResult,
                                     int iPrintTargetDecoy,
                                     Results *pOutput,
                                     FILE *fpOut,
-                                    FILE *fpdb);
+                                    FILE *fpdb,
+                                    const vector<Query*>& queries);
 
    static void GetVal(char *szElement,
                       char *szAttribute,

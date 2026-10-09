@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,34 +31,26 @@ CometWriteTxt::~CometWriteTxt()
 
 void CometWriteTxt::WriteTxt(FILE *fpout,
                              FILE *fpoutd,
-                             FILE *fpdb)
+                             FILE *fpdb,
+                             const vector<Query*>& queries)
 {
    int i;
 
    // Print out the separate decoy hits.
    if (g_staticParams.options.iDecoySearch == 2)
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 1, fpout, fpdb);
-      }
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 2, fpoutd, fpdb);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 1, fpout, fpdb, queries);
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 2, fpoutd, fpdb, queries);
    }
    else
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 0, fpout, fpdb);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 0, fpout, fpdb, queries);
    }
 }
 
@@ -127,13 +119,14 @@ void CometWriteTxt::PrintTxtHeader(FILE *fpout)
 void CometWriteTxt::PrintResults(int iWhichQuery,
                                  int iPrintTargetDecoy,
                                  FILE *fpout,
-                                 FILE *fpdb)  //fpdb is file pointer for either FASTA or .idx file
+                                 FILE *fpdb,
+                                 const vector<Query*>& queries)  //fpdb is file pointer for either FASTA or .idx file
 {
 #ifdef CRUX
-   if ((iPrintTargetDecoy != 2 && g_pvQuery.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
-         || (iPrintTargetDecoy == 2 && g_pvQuery.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
+   if ((iPrintTargetDecoy != 2 && queries.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
+         || (iPrintTargetDecoy == 2 && queries.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
    {
-      Query* pQuery = g_pvQuery.at(iWhichQuery);
+      Query* pQuery = queries.at(iWhichQuery);
 
       int charge = pQuery->_spectrumInfoInternal.usiChargeState;
       double spectrum_neutral_mass = pQuery->_pepMassInfo.dExpPepMass - PROTON_MASS;
@@ -223,7 +216,7 @@ void CometWriteTxt::PrintResults(int iWhichQuery,
 
          unsigned int uiNumTotProteins = 0;
          // print protein list
-         PrintProteins(fpout, fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, &uiNumTotProteins);
+         PrintProteins(fpout, fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, &uiNumTotProteins, queries);
 
          // Cleavage type
          fprintf(fpout, "\t%c%c\t", pOutput[iWhichResult].cPrevAA, pOutput[iWhichResult].cNextAA);
@@ -239,10 +232,10 @@ void CometWriteTxt::PrintResults(int iWhichQuery,
    }
 
 #else
-   if ((iPrintTargetDecoy != 2 && g_pvQuery.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
-         || (iPrintTargetDecoy == 2 && g_pvQuery.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
+   if ((iPrintTargetDecoy != 2 && queries.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
+         || (iPrintTargetDecoy == 2 && queries.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
    {
-      Query* pQuery = g_pvQuery.at(iWhichQuery);
+      Query* pQuery = queries.at(iWhichQuery);
 
       Results *pOutput;
       int iNumPrintLines;
@@ -389,7 +382,7 @@ void CometWriteTxt::PrintResults(int iWhichQuery,
          unsigned int uiNumTotProteins = 0;
 
          // print protein list
-         PrintProteins(fpout, fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, &uiNumTotProteins);
+         PrintProteins(fpout, fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, &uiNumTotProteins, queries);
 
          fprintf(fpout, "\t%u\t", uiNumTotProteins);
 
@@ -421,7 +414,8 @@ void CometWriteTxt::PrintProteins(FILE *fpout,
                                   int iWhichQuery,
                                   int iWhichResult,
                                   int iPrintTargetDecoy,
-                                  unsigned int *uiNumTotProteins)
+                                  unsigned int *uiNumTotProteins,
+                                  const vector<Query*>& queries)
 {
    std::vector<string> vProteinTargets;  // store vector of target protein names
    std::vector<string> vProteinDecoys;   // store vector of decoy protein names
@@ -429,7 +423,7 @@ void CometWriteTxt::PrintProteins(FILE *fpout,
 
    bool bReturnFulProteinString = false;
 
-   CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, uiNumTotProteins, vProteinTargets, vProteinDecoys);
+   CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, uiNumTotProteins, vProteinTargets, vProteinDecoys, queries);
 
    bool bPrintComma = false;
 
@@ -504,7 +498,8 @@ void CometWriteTxt::PrintModifications(FILE *fpout,
       fprintf(fpout, "1_V_%0.6f",
             g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide]-1].dVarModMass);
 
-      if (g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide]-1].iVarModTermDistance == 0)
+      // _N = protein-N-terminus-only mod ('^'), _n = any peptide N-terminus ('n')
+      if (g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide]-1].bProteinNtermOnly)
          fprintf(fpout, "_N");
       else
          fprintf(fpout, "_n");
@@ -581,7 +576,8 @@ void CometWriteTxt::PrintModifications(FILE *fpout,
             pOutput[iWhichResult].usiLenPeptide,
             g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide+1]-1].dVarModMass);
 
-      if (g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide+1]-1].iVarModTermDistance == 0)
+      // _C = protein-C-terminus-only mod ('$'), _c = any peptide C-terminus ('c')
+      if (g_staticParams.variableModParameters.varModList[pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide+1]-1].bProteinCtermOnly)
          fprintf(fpout, "_C");
       else
          fprintf(fpout, "_c");

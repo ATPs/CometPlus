@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -37,37 +37,27 @@ CometWritePepXML::~CometWritePepXML()
 void CometWritePepXML::WritePepXML(FILE *fpout,
                                    FILE *fpoutd,
                                    FILE *fpdb,
-                                   int iNumSpectraSearched)
+                                   int iNumSpectraSearched,
+                                   const vector<Query*>& queries)
 {
    int i;
 
    // Print out the separate decoy hits.
    if (g_staticParams.options.iDecoySearch == 2)
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 1, fpout, fpdb, iNumSpectraSearched);
-      }
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 2, fpoutd, fpdb, iNumSpectraSearched);
-      }
+      for (i = 0; i < (int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 1, fpout, fpdb, iNumSpectraSearched, queries);
+      for (i = 0; i < (int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 2, fpoutd, fpdb, iNumSpectraSearched, queries);
    }
    else
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintResults(i, 0, fpout, fpdb, iNumSpectraSearched);
-      }
+      for (i = 0; i < (int)queries.size(); ++i)
+         if (CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i, queries))
+            PrintResults(i, 0, fpout, fpdb, iNumSpectraSearched, queries);
    }
-
-   fflush(fpout);
 }
 
 bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
@@ -79,7 +69,7 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
    char szModel[SIZE_FILE];
 
    time(&tTime);
-   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", localtime(&tTime));
+   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", comet_localtime(&tTime));
 
    // Get msModel + msManufacturer from mzXML. Easy way to get from mzML too?
    ReadInstrument(szManufacturer, szModel);
@@ -139,6 +129,17 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
    else
       strcpy(szResolvedOutputBaseName, g_staticParams.inputFile.szBaseName);
 
+   // Escape values pulled from file paths / instrument metadata before writing
+   // them into XML attribute values -- e.g. a path containing '&' or '"' would
+   // otherwise produce malformed XML.
+   string strResolvedOutputBaseName = szResolvedOutputBaseName;
+   CometMassSpecUtils::EscapeString(strResolvedOutputBaseName);
+   string strResolvedInputBaseName = szResolvedInputBaseName;
+   CometMassSpecUtils::EscapeString(strResolvedInputBaseName);
+   string strManufacturer = szManufacturer;
+   CometMassSpecUtils::EscapeString(strManufacturer);
+   string strModel = szModel;
+   CometMassSpecUtils::EscapeString(strModel);
 
    // Write out pepXML header.
    fprintf(fpout, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -147,11 +148,11 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
    fprintf(fpout, "xmlns=\"http://regis-web.systemsbiology.net/pepXML\" ");
    fprintf(fpout, "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" ");
    fprintf(fpout, "xsi:schemaLocation=\"http://sashimi.sourceforge.net/schema_revision/pepXML/pepXML_v120.xsd\" ");
-   fprintf(fpout, "summary_xml=\"%s.pep.xml\">\n", szResolvedOutputBaseName);
+   fprintf(fpout, "summary_xml=\"%s.pep.xml\">\n", strResolvedOutputBaseName.c_str());
 
-   fprintf(fpout, " <msms_run_summary base_name=\"%s\" ", szResolvedInputBaseName);
-   fprintf(fpout, "msManufacturer=\"%s\" ", szManufacturer);
-   fprintf(fpout, "msModel=\"%s\" ", szModel);
+   fprintf(fpout, " <msms_run_summary base_name=\"%s\" ", strResolvedInputBaseName.c_str());
+   fprintf(fpout, "msManufacturer=\"%s\" ", strManufacturer.c_str());
+   fprintf(fpout, "msModel=\"%s\" ", strModel.c_str());
 
    // Grab file extension from file name
    if ( (pStr = strrchr(g_staticParams.inputFile.szFileName, '.')) == NULL)
@@ -169,8 +170,10 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
       while(*pStr!='.') pStr--;
    }
 
+   string strRawData = pStr;
+   CometMassSpecUtils::EscapeString(strRawData);
    fprintf(fpout, "raw_data_type=\"raw\" ");
-   fprintf(fpout, "raw_data=\"%s\">\n", pStr);
+   fprintf(fpout, "raw_data=\"%s\">\n", strRawData.c_str());
 
    if (!strncmp(g_staticParams.enzymeInformation.szSampleEnzymeBreakAA, "-", 1)
          && !strncmp(g_staticParams.enzymeInformation.szSampleEnzymeNoBreakAA, "-", 1))
@@ -187,13 +190,15 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
          g_staticParams.enzymeInformation.iSampleEnzymeOffSet?'C':'N');
    fprintf(fpout, " </sample_enzyme>\n");
 
-   fprintf(fpout, " <search_summary base_name=\"%s\"", szResolvedOutputBaseName);
+   fprintf(fpout, " <search_summary base_name=\"%s\"", strResolvedOutputBaseName.c_str());
    fprintf(fpout, " search_engine=\"Comet\" search_engine_version=\"%s%s\"", (g_staticParams.options.bMango?"Mango ":""), g_sCometVersion.c_str());
    fprintf(fpout, " precursor_mass_type=\"%s\"", g_staticParams.massUtility.bMonoMassesParent?"monoisotopic":"average");
    fprintf(fpout, " fragment_mass_type=\"%s\"", g_staticParams.massUtility.bMonoMassesFragment?"monoisotopic":"average");
    fprintf(fpout, " search_id=\"1\">\n");
 
-   fprintf(fpout, "  <search_database local_path=\"%s\"", g_staticParams.databaseInfo.szDatabase);
+   string strDatabase = g_staticParams.databaseInfo.szDatabase;
+   CometMassSpecUtils::EscapeString(strDatabase);
+   fprintf(fpout, "  <search_database local_path=\"%s\"", strDatabase.c_str());
    fprintf(fpout, " type=\"%s\"/>\n", g_staticParams.options.iWhichReadingFrame==0?"AA":"NA");
 
    fprintf(fpout, "  <enzymatic_search_constraint enzyme=\"%s\" max_num_internal_cleavages=\"%d\" min_number_termini=\"%d\"/>\n",
@@ -210,6 +215,13 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
       WriteVariableMod(fpout, iWhichVariableMod, 0);  // third parameter writes amino acid mods
    }
 
+   for (unsigned int i = 0; i < g_staticParams.variableModParameters.uiNumCompoundMasses; ++i)
+   {
+      fprintf(fpout, "  <aminoacid_modification aminoacid=\"J\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\"/>\n",
+            g_staticParams.variableModParameters.vdCompoundMasses.at(i),
+            g_staticParams.massUtility.pdAAMassParent['J'] + g_staticParams.variableModParameters.vdCompoundMasses.at(i));
+   }
+
    WriteStaticMod(fpout, searchMgr, "add_G_glycine");
    WriteStaticMod(fpout, searchMgr, "add_A_alanine");
    WriteStaticMod(fpout, searchMgr, "add_S_serine");
@@ -220,7 +232,7 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
    WriteStaticMod(fpout, searchMgr, "add_L_leucine");
    WriteStaticMod(fpout, searchMgr, "add_I_isoleucine");
    WriteStaticMod(fpout, searchMgr, "add_N_asparagine");
-   WriteStaticMod(fpout, searchMgr, "add_O_ornithine");
+   WriteStaticMod(fpout, searchMgr, "add_O_pyrrolysine");
    WriteStaticMod(fpout, searchMgr, "add_D_aspartic_acid");
    WriteStaticMod(fpout, searchMgr, "add_Q_glutamine");
    WriteStaticMod(fpout, searchMgr, "add_K_lysine");
@@ -233,7 +245,7 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
    WriteStaticMod(fpout, searchMgr, "add_W_tryptophan");
    WriteStaticMod(fpout, searchMgr, "add_B_user_amino_acid");
    WriteStaticMod(fpout, searchMgr, "add_J_user_amino_acid");
-   WriteStaticMod(fpout, searchMgr, "add_U_user_amino_acid");
+   WriteStaticMod(fpout, searchMgr, "add_U_selenocysteine");
    WriteStaticMod(fpout, searchMgr, "add_X_user_amino_acid");
    WriteStaticMod(fpout, searchMgr, "add_Z_user_amino_acid");
 
@@ -303,7 +315,6 @@ bool CometWritePepXML::WritePepXMLHeader(FILE *fpout,
 
 
    fprintf(fpout, " </search_summary>\n");
-   fflush(fpout);
 
    return true;
 }
@@ -321,77 +332,71 @@ void CometWritePepXML::WriteVariableMod(FILE *fpout,
 
       for (int i=0; i<iLen; ++i)
       {
-         if (bWriteTerminalMods)
+         char c = varModsParam.szVarModChar[i];
+
+         // Terminal codes: 'n'/'c' = any peptide terminus; '^'/'$' = protein N-/C-terminus only.
+         // A slot holding both codes for one terminus ("n^", "c$") is peptide-scoped in the
+         // search (bProteinNtermOnly/bProteinCtermOnly are false), so declare it once, as 'n'/'c'.
+         if ((c == '^' && strchr(varModsParam.szVarModChar, 'n') != NULL)
+               || (c == '$' && strchr(varModsParam.szVarModChar, 'c') != NULL))
+            continue;
+
+         if (c == 'n' || c == 'c' || c == '^' || c == '$')
          {
-            if (varModsParam.szVarModChar[i] == 'n')
+            if (!bWriteTerminalMods)
+               continue;
+
+            if (c == 'n' || c == '^')
             {
-               if (varModsParam.iVarModTermDistance == 0 && (varModsParam.iWhichTerm == 1 || varModsParam.iWhichTerm == 3))
+               if (c == '^')
                {
-                  // ignore if N-term mod on C-term
+                  // massdiff = mod mass + h
+                  fprintf(fpout, "  <terminal_modification terminus=\"N\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"Y\"/>\n",
+                     varModsParam.dVarModMass,
+                     varModsParam.dVarModMass
+                     + g_staticParams.staticModifications.dAddNterminusProtein
+                     + g_staticParams.precalcMasses.dNtermProton
+                     - PROTON_MASS + g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
                }
                else
                {
-                  // print this if N-term protein variable mod or a generic N-term mod there's also N-term protein static mod
-                  if (varModsParam.iWhichTerm == 0 && varModsParam.iVarModTermDistance == 0)
-                  {
-                     // massdiff = mod mass + h
-                     fprintf(fpout, "  <terminal_modification terminus=\"N\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"Y\"/>\n",
-                        varModsParam.dVarModMass,
-                        varModsParam.dVarModMass
-                        + g_staticParams.staticModifications.dAddNterminusProtein
-                        + g_staticParams.precalcMasses.dNtermProton
-                        - PROTON_MASS + g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
-                  }
-                  // print this if non-protein N-term variable mod
-                  else
-                  {
-                     fprintf(fpout, "  <terminal_modification terminus=\"N\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"N\"/>\n",
-                        varModsParam.dVarModMass,
-                        varModsParam.dVarModMass
-                        + g_staticParams.precalcMasses.dNtermProton
-                        - PROTON_MASS + g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
-                  }
+                  fprintf(fpout, "  <terminal_modification terminus=\"N\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"N\"/>\n",
+                     varModsParam.dVarModMass,
+                     varModsParam.dVarModMass
+                     + g_staticParams.precalcMasses.dNtermProton
+                     - PROTON_MASS + g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
                }
             }
-            else if (varModsParam.szVarModChar[i] == 'c')
+            else
             {
-               if (varModsParam.iVarModTermDistance == 0 && (varModsParam.iWhichTerm == 0 || varModsParam.iWhichTerm == 2))
+               if (c == '$')
                {
-                  // ignore if C-term mod on N-term
+                  // massdiff = mod mass + oh
+                  fprintf(fpout, "  <terminal_modification terminus=\"C\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"Y\"/>\n",
+                     varModsParam.dVarModMass,
+                     varModsParam.dVarModMass
+                     + g_staticParams.staticModifications.dAddCterminusProtein
+                     + g_staticParams.precalcMasses.dCtermOH2Proton
+                     - PROTON_MASS
+                     - g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
                }
                else
                {
-                  // print this if C-term protein variable mod or a generic C-term mod there's also C-term protein static mod
-                  if (varModsParam.iWhichTerm == 1 && varModsParam.iVarModTermDistance == 0)
-                  {
-                     // massdiff = mod mass + oh
-                     fprintf(fpout, "  <terminal_modification terminus=\"C\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"Y\"/>\n",
-                        varModsParam.dVarModMass,
-                        varModsParam.dVarModMass
-                        + g_staticParams.staticModifications.dAddCterminusProtein
-                        + g_staticParams.precalcMasses.dCtermOH2Proton
-                        - PROTON_MASS
-                        - g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
-                  }
-                  // print this if non-protein C-term variable mod
-                  else
-                  {
-                     fprintf(fpout, "  <terminal_modification terminus=\"C\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"N\"/>\n",
-                        varModsParam.dVarModMass,
-                        varModsParam.dVarModMass
-                        + g_staticParams.precalcMasses.dCtermOH2Proton
-                        - PROTON_MASS
-                        - g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
-                  }
+                  fprintf(fpout, "  <terminal_modification terminus=\"C\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\" protein_terminus=\"N\"/>\n",
+                     varModsParam.dVarModMass,
+                     varModsParam.dVarModMass
+                     + g_staticParams.precalcMasses.dCtermOH2Proton
+                     - PROTON_MASS
+                     - g_staticParams.massUtility.pdAAMassFragment[(int)'h']);
                }
             }
          }
-         else if (varModsParam.szVarModChar[i]!='c' && varModsParam.szVarModChar[i]!='n')
+         else if (!bWriteTerminalMods)   // residue declarations belong to the first pass only
          {
             fprintf(fpout, "  <aminoacid_modification aminoacid=\"%c\" massdiff=\"%0.6f\" mass=\"%0.6f\" variable=\"Y\"%s/>\n",
-                  varModsParam.szVarModChar[i],
+                  c,
                   varModsParam.dVarModMass,
-                  g_staticParams.massUtility.pdAAMassParent[(int)varModsParam.szVarModChar[i]] + varModsParam.dVarModMass,
+                  g_staticParams.massUtility.pdAAMassParent[(int)c] + varModsParam.dVarModMass,
                   (varModsParam.iBinaryMod?" binary=\"Y\"":""));
          }
       }
@@ -418,21 +423,21 @@ void CometWritePepXML::WritePepXMLEndTags(FILE *fpout)
 {
    fprintf(fpout, " </msms_run_summary>\n");
    fprintf(fpout, "</msms_pipeline_analysis>\n");
-   fflush(fpout);
 }
 
 void CometWritePepXML::PrintResults(int iWhichQuery,
                                     int iPrintTargetDecoy,
                                     FILE *fpout,
                                     FILE *fpdb,
-                                    int iNumSpectraSearched)
+                                    int iNumSpectraSearched,
+                                    const vector<Query*>& queries)
 {
    int  i,
         iNumPrintLines,
         iMinLength;
    char *pStr;
 
-   Query* pQuery = g_pvQuery.at(iWhichQuery);
+   Query* pQuery = queries.at(iWhichQuery);
 
    // look for either \ or / separator so valid for Windows or Linux
    if ((pStr = strrchr(g_staticParams.inputFile.szBaseName, '\\')) == NULL
@@ -479,7 +484,6 @@ void CometWritePepXML::PrintResults(int iWhichQuery,
       fprintf(fpout, ">\n");
 
    fprintf(fpout, "  <search_result>\n");
-   fflush(fpout);
 
    Results *pOutput;
 
@@ -510,7 +514,7 @@ void CometWritePepXML::PrintResults(int iWhichQuery,
    for (int iWhichResult=0; iWhichResult<iNumPrintLines; ++iWhichResult)
    {
       if (pOutput[iWhichResult].fXcorr > g_staticParams.options.dMinimumXcorr)
-         PrintPepXMLSearchHit(iWhichQuery, iWhichResult, iPrintTargetDecoy, pOutput, fpout, fpdb);
+         PrintPepXMLSearchHit(iWhichQuery, iWhichResult, iPrintTargetDecoy, pOutput, fpout, fpdb, queries);
    }
 
    fprintf(fpout, "  </search_result>\n");
@@ -523,14 +527,15 @@ void CometWritePepXML::PrintPepXMLSearchHit(int iWhichQuery,
                                             int iPrintTargetDecoy,
                                             Results *pOutput,
                                             FILE *fpout,
-                                            FILE *fpdb)
+                                            FILE *fpdb,
+                                            const vector<Query*>& queries)
 {
    int  i;
    int iNTT;
    int iNMC;
    unsigned int uiNumTotProteins = 0;
 
-   Query* pQuery = g_pvQuery.at(iWhichQuery);
+   Query* pQuery = queries.at(iWhichQuery);
 
    CalcNTTNMC(pOutput, iWhichResult, &iNTT, &iNMC);
 
@@ -539,7 +544,7 @@ void CometWritePepXML::PrintPepXMLSearchHit(int iWhichQuery,
    std::vector<string>::iterator it;
 
    bool bReturnFulProteinString = false;
-   CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys);
+   CometMassSpecUtils::GetProteinNameString(fpdb, iWhichQuery, iWhichResult, iPrintTargetDecoy, bReturnFulProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys, queries);
 
    fprintf(fpout, "   <search_hit hit_rank=\"%d\"", pOutput[iWhichResult].usiRankXcorr);
    fprintf(fpout, " peptide=\"%s\"", pOutput[iWhichResult].szPeptide);

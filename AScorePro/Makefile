@@ -1,6 +1,7 @@
 .DEFAULT_GOAL := all
 
-CC = g++
+CC ?= gcc
+CXX ?= g++
 CFLAGS = -O3 -std=c++14
 SLFLAGS = -shared -fPIC -g
 INCLUDE = -I./include
@@ -28,11 +29,11 @@ $(BUILD_DIR)/ :
 
 $(ASCOREPRO_DST) : | $(BUILD_DIR)/
 $(ASCOREPRO_DST) : $(ASCOREPRO_DSTDIR)%.o : $(ASCOREPRO_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
+	$(CXX) $(CFLAGS) -static $(INCLUDE) $(DFLAGS) $< -c -o $@
 
 $(ASCOREPRO_DSO) : | $(BUILD_DIR)/
 $(ASCOREPRO_DSO) : $(ASCOREPRO_DSTDIR)%.lo : $(ASCOREPRO_SRCDIR)%.cpp
-	$(CC) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS) $< -c -o $@
+	$(CXX) $(CFLAGS) $(SLFLAGS) $(INCLUDE) $(DFLAGS) $< -c -o $@
 
 clean:
 	rm -rf $(ASCOREPRO_DST) $(ASCOREPRO_DSO) libascorepro.a

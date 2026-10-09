@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,15 +24,18 @@
 struct PostAnalysisThreadData
 {
    int iQueryIndex;
+   const vector<Query*>* pQueries;
 
    PostAnalysisThreadData()
    {
       iQueryIndex = -1;
+      pQueries = nullptr;
    }
 
-   PostAnalysisThreadData(int iQueryIndex_in)
+   PostAnalysisThreadData(int iQueryIndex_in, const vector<Query*>* pQueries_in)
    {
       iQueryIndex = iQueryIndex_in;
+      pQueries = pQueries_in;
    }
 };
 
@@ -41,44 +44,44 @@ class CometPostAnalysis
 public:
    CometPostAnalysis();
    ~CometPostAnalysis();
-   static bool PostAnalysis(ThreadPool* tp);
-   static void PostAnalysisThreadProc(PostAnalysisThreadData *pThreadData,
+   static bool PostAnalysis(ThreadPool* tp, const vector<Query*>& queries);
+   static void PostAnalysisThreadProc(PostAnalysisThreadData* pThreadData,
                                       ThreadPool* tp);
-   static void CalculateDeltaCn(int i);
+   // Query*-based overloads, the only versions now
+   static void CalculateDeltaCn(Query* pQuery);
    static void CalculateDeltaCnsAndRank(Results* pOutput,
-                                       int iNumPrintLines);
-   static void AnalyzeSP(int i);
-   static void CalculateSP(Results *pOutput,
-                           int iWhichQuery,
+                                        int iNumPrintLines);
+   static void AnalyzeSP(Query* pQuery);
+   static void CalculateSP(Results* pOutput,
+                           Query* pQuery,
                            int iSize);
-   static bool CalculateEValue(int iWhichQuery,
+   static bool CalculateEValue(Query* pQuery,
                                bool bTopHitOnly);
-   static void CalculateAScorePro(int iWhichQuery,
+   static void CalculateAScorePro(Query* pQuery,
                                   AScoreProCpp::AScoreDllInterface* ascoreInterface);
-   static bool SortFnXcorr(const Results &a,
-                           const Results &b);
+   static bool SortFnXcorr(const Results& a,
+                           const Results& b);
    static bool SortSpecLibFnXcorrMS1(const SpecLibResultsMS1& a,
                                      const SpecLibResultsMS1& b);
 
 private:
 
-   static bool SortFnSp(const Results &a,
-                        const Results &b);
-
-   static bool SortFnMod(const Results &a,
-                         const Results &b);
-   static bool GenerateXcorrDecoys(int iWhichQuery);
-   static void LinearRegression(int *pHistogram,
-                                double *dSlope,
-                                double *dIntercept,
-                                int *iMaxCorr,
-                                int *iStartCorr,
-                                int *iNextCorr);
-   static float FindSpScore(Query *pQuery,
+   static bool SortFnSp(const Results& a,
+                        const Results& b);
+   static bool SortFnMod(const Results& a,
+                         const Results& b);
+   static bool GenerateXcorrDecoys(Query* pQuery);
+   static void LinearRegression(int* pHistogram,
+                                double* dSlope,
+                                double* dIntercept,
+                                int* iMaxCorr,
+                                int* iStartCorr,
+                                int* iNextCorr);
+   static float FindSpScore(Query* pQuery,
                             int bin,
                             int iMax);
-   static bool ProteinEntryCmp(const struct ProteinEntryStruct &a,
-                               const struct ProteinEntryStruct &b);
+   static bool ProteinEntryCmp(const struct ProteinEntryStruct& a,
+                               const struct ProteinEntryStruct& b);
 };
 
 

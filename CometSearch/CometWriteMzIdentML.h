@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -53,13 +53,14 @@ public:
 
    static void WriteMzIdentMLTmp(FILE *fpout,
                                  FILE *fpoutd,
-                                 FILE *fpdb,
-                                 int iBatchNum);
+                                 int iBatchNum,
+                                 const vector<Query*>& queries);
 
    static void WriteMzIdentML(FILE *fpout,
                               FILE *fpdb,
                               string sTmpFile,
-                              CometSearchManager &searchMgr);
+                              CometSearchManager &searchMgr,
+                              bool bIdxNoFasta);
 
 private:
 
@@ -68,7 +69,8 @@ private:
    static void PrintTmpPSM(int iWhichQuery,
                            int iPrintTargetDecoy,
                            int iBatchNum,
-                           FILE *fpOut);
+                           FILE *fpOut,
+                           const vector<Query*>& queries);
 
    static void WriteMods(FILE *fpout,
                          CometSearchManager &searchMgr);
@@ -104,7 +106,8 @@ private:
    static bool ParseTmpFile(FILE *fpout,
                             FILE *fpdb,
                             string ssTmpFile,
-                            CometSearchManager &searchMgr);
+                            CometSearchManager &searchMgr,
+                            bool bIdxNoFasta);
 };
 
 #endif

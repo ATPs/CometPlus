@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,43 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#ifndef _OSSPECIFICTHREADING_H_
+#define _OSSPECIFICTHREADING_H_
 
-///////////////////////////////////////////////////////////////////////////////
-// This file defines generic types for OS-specific threading resources
-///////////////////////////////////////////////////////////////////////////////
+// Modern C++ cross-platform threading using standard library
+#include <mutex>
 
-#ifndef _OSSPECIFICTHREADING_H
-#define _OSSPECIFICTHREADING_H
+// Type definitions for cross-platform threading
+using Mutex = std::mutex;
 
-#ifdef _WIN32
-
-///////////////////////////////////////////////////////////////////////////////
-//  Windows-specific definitions for threading
-///////////////////////////////////////////////////////////////////////////////
-#include <windows.h>
-
-typedef CRITICAL_SECTION Mutex;
-typedef HANDLE Semaphore;
-typedef unsigned int ThreadId;
-typedef void* (__cdecl *ThreadProc)(void*);
-
-#else
-
-///////////////////////////////////////////////////////////////////////////////
-//  Posix-specific definitions for threading
-///////////////////////////////////////////////////////////////////////////////
-#include <pthread.h>
-
-typedef pthread_mutex_t Mutex;
-typedef pthread_t ThreadId;
-typedef void* (*ThreadProc)(void*);
-typedef struct PosixSemaphore
-{
-   pthread_mutex_t mutex;
-   pthread_cond_t condition;
-   bool conditionSet;
-} Semaphore;
-
-#endif // ifdef _WIN32
-
-#endif  // ifndef _OSSPECIFICTHREADING_H
+#endif // _OSSPECIFICTHREADING_H_

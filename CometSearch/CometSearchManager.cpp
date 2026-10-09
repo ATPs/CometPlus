@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,6 +13,7 @@
 // limitations under the License.
 
 
+#include <cstdarg>
 #include "Common.h"
 #include "CometMassSpecUtils.h"
 #include "CometSearch.h"
@@ -23,6 +24,12 @@
 #include "CometWritePepXML.h"
 #include "CometWriteMzIdentML.h"
 #include "CometWritePercolator.h"
+#include "output/IResultWriter.h"
+#include "output/SqtWriter.h"
+#include "output/TxtWriter.h"
+#include "output/PepXmlWriter.h"
+#include "output/MzIdentMlWriter.h"
+#include "output/PercolatorWriter.h"
 #include "CometDataInternal.h"
 #include "CometSearchManager.h"
 #include "CometStatus.h"
@@ -33,49 +40,80 @@
 #include "CometPlusMultiDB.h"
 #include "AScoreOptions.h"
 #include "AScoreFactory.h"
-#include "zlib.h"
-
+#include "search/SearchSession.h"
+#include "search/SearchUtils.h"
+#include "search/ISearchStrategy.h"
+#include "search/FiStrategy.h"
+#include "search/FastaStrategy.h"
+#include "search/PiStrategy.h"
+#include "search/Pipeline.h"
 
 #include <sstream>
+#include <cstdio>
+#include <cstdlib>    // _exit()
 
-#undef PERF_DEBUG
 
-std::vector<Query*>           g_pvQuery;
-std::vector<QueryMS1*>        g_pvQueryMS1;
+extern comet_fileoffset_t clSizeCometFileOffset;
+
 std::vector<InputFileInfo *>  g_pvInputFiles;
 StaticParams                  g_staticParams;
-vector<DBIndex>               g_pvDBIndex;
+vector<DBIndex>                                  g_pvDBIndex;
+vector<vector<vector<PepGenTupleShort>>>         g_vvvPepGenShort;
+vector<vector<vector<PepGenTuple>>>              g_vvvPepGenLong;
 MassRange                     g_massRange;
 Mutex                         g_pvQueryMutex;
 Mutex                         g_pvDBIndexMutex;
 Mutex                         g_preprocessMemoryPoolMutex;
-Mutex                         g_searchMemoryPoolMutex;
+Mutex                         g_ms1AlignerMutex;
 CometStatus                   g_cometStatus;
 string                        g_sCometVersion;
 map<long long, IndexProteinStruct>    g_pvProteinNames;  // for either db index
 
+vector<string> g_pvProteinNameCache;  // populated at index load; eliminates per-spectrum fopen in RTS path
 
 AScoreProCpp::AScoreOptions   g_AScoreOptions;  // AScore options
+bool                          g_bAScoreRestrictedSlots = false;       // see core/Types.h
+std::atomic<unsigned int>     g_uiAScoreOptionsGeneration{0};         // see core/Types.h
+// Thread-safety note - g_AScoreInterface is shared across PostAnalysis threads.
+// AScoreDllInterface::CalculateScoreWithOptions() is assumed to be thread-safe because
+// it does not modify any mutable member state; all intermediate computation uses local
+// variables. If AScorePro is ever changed to use internal mutable state, this must be
+// protected with a mutex or made thread-local.
 AScoreProCpp::AScoreDllInterface* g_AScoreInterface;
 
-vector<vector<comet_fileoffset_t>> g_pvProteinsList;
-unsigned int** g_iFragmentIndex;                            // stores fragment index; [BIN(fragmass)][which g_vFragmentPeptides entries]
-unsigned int* g_iCountFragmentIndex;                        // stores counts of fragment index; [BIN(fragmass)]
+ProteinsListCSR g_pvProteinsList;
+
+// Fragment index globals - INITIALIZED ONCE, READ-ONLY DURING SEARCH
+unsigned int* g_iFragmentIndex;                             // CSR flat data: concatenated posting lists
+uint64_t*     g_iFragmentIndexOffset;                       // CSR offsets [uiMaxFragmentArrayIndex+1]
 bool* g_bIndexPrecursors;                                   // array for BIN(precursors), set to true if precursor present in file
-vector<struct FragmentPeptidesStruct> g_vFragmentPeptides;  // each peptide is represented here iWhichPeptide, which mod if any, calculated mass
-vector<PlainPeptideIndexStruct> g_vRawPeptides;             // list of unmodified peptides and their proteins as file pointers
+VariantArray g_fragmentPeptides;  // FI_DB's per-variant SoA (13B/entry): iWhichPeptide, which mod if any, fixed-point mass key (docs/20260827_PI_memory.md Section 7.1); see core/Types.h
+RawPeptideTable g_vRawPeptides;             // list of unmodified peptides and their protein references, pooled (docs/20260827_PI_memory.md Phase 3); see core/Types.h
+VariantArray g_dbIndexVariants;   // PI_DB's compact per-variant SoA (13B/entry), regenerated once per session (docs/20260730_PI_reduction.md Phase 0.5, docs/20260827_PI_memory.md Phase 2); see core/Types.h
 vector<vector<unsigned int>> g_vulSpecLibPrecursorIndex;    // mass index for SpecLib
 vector<SpecLibStruct> g_vSpecLib;                           // stores the SpecLib
 
-bool g_bPlainPeptideIndexRead = false;
-bool g_bPeptideIndexRead = false;
-bool g_bSpecLibRead = false;
+std::atomic<bool> g_bPlainPeptideIndexRead = false;
+std::atomic<bool> g_bPeptideIndexRead = false;
+// Separate from g_bPeptideIndexRead: CometPeptideIndex::ReadPeptideIndex() sets that flag
+// at its own end, before EnsurePeptideIndexLoaded() (CometSearch.cpp) goes on to also run
+// InitializeMassesFromPeptideIndex() and (if enabled) create the AScorePro interface --
+// this flag is set only once ALL of that has completed, so EnsurePeptideIndexLoaded()'s
+// unlocked fast-path check can't observe "read" as true while masses/AScorePro are still
+// being set up on another thread. See EnsurePeptideIndexLoaded()'s own comment for detail.
+std::atomic<bool> g_bPeptideIndexFullyInitialized = false;
+std::atomic<bool> g_bSpecLibRead = false;
 bool g_bPerformSpecLibSearch = false;
 bool g_bPerformDatabaseSearch = false;
 bool g_bCometPreprocessMemoryAllocated = false;
 bool g_bCometSearchMemoryAllocated = false;
 
 bool g_bIdxNoFasta = false;  // if true, .idx file has no associated .fasta file
+
+// FI Thread-safety notes:
+// - Index is created once in InitializeSingleSpectrumSearch() under mutex protection
+// - All search threads access index READ-ONLY
+// - No modifications after g_bPlainPeptideIndexRead = true
 
 double dMaxSpecLibRT = 0.0;
 
@@ -123,474 +161,6 @@ static std::string GetHostName()
    return {};
 }
 
-static bool TryGetSpectrumGzTempSuffix(const char *pszFileName, std::string& sSuffix)
-{
-   sSuffix.clear();
-   if (pszFileName == NULL)
-      return false;
-
-   int iLen = (int)strlen(pszFileName);
-   if (iLen >= 7
-         && !STRCMP_IGNORE_CASE(pszFileName + iLen - 7, ".mgf.gz"))
-   {
-      sSuffix = ".mgf";
-      return true;
-   }
-
-   if (iLen >= 8
-         && !STRCMP_IGNORE_CASE(pszFileName + iLen - 8, ".mzML.gz"))
-   {
-      sSuffix = ".mzML";
-      return true;
-   }
-
-   if (iLen >= 9
-         && !STRCMP_IGNORE_CASE(pszFileName + iLen - 9, ".mzXML.gz"))
-   {
-      sSuffix = ".mzXML";
-      return true;
-   }
-
-   if (iLen < 1)
-      return false;
-   return false;
-}
-
-static std::string GetOutputDirFromBaseName(const char *pszBaseName)
-{
-   if (pszBaseName == NULL || pszBaseName[0] == '\0')
-      return ".";
-
-   std::string sBaseName = pszBaseName;
-   size_t iPos = sBaseName.find_last_of("/\\");
-   if (iPos == std::string::npos)
-      return ".";
-   else if (iPos == 0)
-      return sBaseName.substr(0, 1);
-
-   return sBaseName.substr(0, iPos);
-}
-
-static bool CreateTempSpectrumFromGz(const std::string& sGzPath,
-                                     const std::string& sOutputDir,
-                                     const std::string& sTempSuffix,
-                                     std::string& sTempSpectrumPath,
-                                     std::string& sErrorMsg)
-{
-   sTempSpectrumPath.clear();
-   sErrorMsg.clear();
-
-   if (sTempSuffix.empty())
-   {
-      sErrorMsg = " Error - invalid temporary spectrum suffix.\n";
-      return false;
-   }
-
-   std::string sTemplatePath = sOutputDir;
-#ifdef _WIN32
-   sTemplatePath += "\\.cometplus_specgz_XXXXXX" + sTempSuffix;
-#else
-   sTemplatePath += "/.cometplus_specgz_XXXXXX" + sTempSuffix;
-#endif
-
-   FILE* fpCheck = fopen(sGzPath.c_str(), "rb");
-   if (fpCheck == NULL)
-   {
-      sErrorMsg = " Error - cannot open gzip spectrum input \"" + sGzPath + "\".\n";
-      return false;
-   }
-
-   unsigned char aMagic[2] = { 0, 0 };
-   size_t iMagicRead = fread(aMagic, 1, 2, fpCheck);
-   fclose(fpCheck);
-   if (iMagicRead != 2 || aMagic[0] != 0x1f || aMagic[1] != 0x8b)
-   {
-      sErrorMsg = " Error - input file \"" + sGzPath + "\" does not have a valid gzip header.\n";
-      return false;
-   }
-
-   gzFile gzInput = gzopen(sGzPath.c_str(), "rb");
-   if (gzInput == NULL)
-   {
-      sErrorMsg = " Error - cannot open gzip spectrum input \"" + sGzPath + "\".\n";
-      return false;
-   }
-
-#ifdef _WIN32
-   std::vector<char> vPathBuf(sTemplatePath.begin(), sTemplatePath.end());
-   vPathBuf.push_back('\0');
-   errno_t err = _mktemp_s(vPathBuf.data(), vPathBuf.size());
-   if (err != 0)
-   {
-      gzclose(gzInput);
-      sErrorMsg = " Error - cannot create temporary spectrum path in \"" + sOutputDir + "\".\n";
-      return false;
-   }
-
-   FILE* fpOutput = fopen(vPathBuf.data(), "wb");
-   if (fpOutput == NULL)
-   {
-      gzclose(gzInput);
-      sErrorMsg = " Error - cannot write temporary spectrum file \"" + std::string(vPathBuf.data()) + "\".\n";
-      return false;
-   }
-   sTempSpectrumPath = vPathBuf.data();
-#else
-   std::vector<char> vPathBuf(sTemplatePath.begin(), sTemplatePath.end());
-   vPathBuf.push_back('\0');
-   int iFd = mkstemps(vPathBuf.data(), (int)sTempSuffix.size()); // keep target suffix
-   if (iFd == -1)
-   {
-      gzclose(gzInput);
-      sErrorMsg = " Error - cannot create temporary spectrum path in \"" + sOutputDir + "\".\n";
-      return false;
-   }
-
-   FILE* fpOutput = fdopen(iFd, "wb");
-   if (fpOutput == NULL)
-   {
-      close(iFd);
-      remove(vPathBuf.data());
-      gzclose(gzInput);
-      sErrorMsg = " Error - cannot write temporary spectrum file \"" + std::string(vPathBuf.data()) + "\".\n";
-      return false;
-   }
-   sTempSpectrumPath = vPathBuf.data();
-#endif
-
-   std::vector<unsigned char> vBuffer(1 << 20);
-   while (true)
-   {
-      int iRead = gzread(gzInput, vBuffer.data(), (unsigned int)vBuffer.size());
-      if (iRead > 0)
-      {
-         size_t iWritten = fwrite(vBuffer.data(), 1, (size_t)iRead, fpOutput);
-         if (iWritten != (size_t)iRead)
-         {
-            fclose(fpOutput);
-            gzclose(gzInput);
-            remove(sTempSpectrumPath.c_str());
-            sTempSpectrumPath.clear();
-            sErrorMsg = " Error - failed writing temporary spectrum file.\n";
-            return false;
-         }
-      }
-      else if (iRead == 0)
-      {
-         break;
-      }
-      else
-      {
-         int iZErr = Z_OK;
-         const char* pszZErr = gzerror(gzInput, &iZErr);
-         fclose(fpOutput);
-         gzclose(gzInput);
-         remove(sTempSpectrumPath.c_str());
-         sTempSpectrumPath.clear();
-         sErrorMsg = " Error - failed while inflating gzip input \"" + sGzPath + "\"";
-         if (pszZErr != NULL && iZErr != Z_OK)
-            sErrorMsg += ": " + std::string(pszZErr);
-         sErrorMsg += ".\n";
-         return false;
-      }
-   }
-
-   fclose(fpOutput);
-   gzclose(gzInput);
-   return true;
-}
-
-static bool GetSpectrumReadPath(const char *pszInputPath,
-                                const char *pszBaseName,
-                                std::map<std::string, std::string>& mapMgfGzTempFiles,
-                                std::vector<std::string>& vCleanupFiles,
-                                std::string& sReadPath,
-                                std::string& sErrorMsg)
-{
-   if (pszInputPath == NULL)
-   {
-      sErrorMsg = " Error - invalid null input spectrum path.\n";
-      return false;
-   }
-
-   sReadPath = pszInputPath;
-
-   std::string sTempSuffix;
-   if (!TryGetSpectrumGzTempSuffix(pszInputPath, sTempSuffix))
-      return true;
-
-   auto it = mapMgfGzTempFiles.find(sReadPath);
-   if (it != mapMgfGzTempFiles.end())
-   {
-      sReadPath = it->second;
-      return true;
-   }
-
-   std::string sTempSpectrumPath;
-   if (!CreateTempSpectrumFromGz(sReadPath,
-                                 GetOutputDirFromBaseName(pszBaseName),
-                                 sTempSuffix,
-                                 sTempSpectrumPath,
-                                 sErrorMsg))
-      return false;
-
-   mapMgfGzTempFiles[sReadPath] = sTempSpectrumPath;
-   vCleanupFiles.push_back(sTempSpectrumPath);
-   sReadPath = sTempSpectrumPath;
-   return true;
-}
-
-static InputType GetInputType(const char *pszFileName)
-{
-   int iLen = (int)strlen(pszFileName);
-
-   if (!STRCMP_IGNORE_CASE(pszFileName + iLen - 6, ".mzXML")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 5, ".mzML")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 6, ".mzMLb")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 9, ".mzXML.gz")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 8, ".mzML.gz"))
-
-   {
-      return InputType_MZXML;
-   }
-   else if (!STRCMP_IGNORE_CASE(pszFileName + iLen - 4, ".raw"))
-   {
-      return InputType_RAW;
-   }
-   else if (!STRCMP_IGNORE_CASE(pszFileName + iLen - 4, ".ms2")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 5, ".cms2"))
-   {
-      return InputType_MS2;
-   }
-   else if (!STRCMP_IGNORE_CASE(pszFileName + iLen - 4, ".mgf")
-         || !STRCMP_IGNORE_CASE(pszFileName + iLen - 7, ".mgf.gz"))
-   {
-      return InputType_MGF;
-   }
-
-   return InputType_UNKNOWN;
-}
-
-static bool UpdateInputFile(InputFileInfo *pFileInfo)
-{
-   bool bUpdateBaseName = false;
-   bool bPreserveCallerBaseName = false;
-   char szTmpBaseName[SIZE_FILE];
-
-   bPreserveCallerBaseName = (pFileInfo->szBaseName[0] != '\0');
-
-   if (!bPreserveCallerBaseName)
-   {
-      // Make sure not set on command line OR more than 1 input file
-      // Need to do this check here before g_staticParams.inputFile is set to *pFileInfo
-      if (g_staticParams.inputFile.szBaseName[0] =='\0' || g_pvInputFiles.size()>1)
-         bUpdateBaseName = true;
-      else
-         strcpy(szTmpBaseName, g_staticParams.inputFile.szBaseName);
-   }
-
-   g_staticParams.inputFile = *pFileInfo;
-
-   g_staticParams.inputFile.iInputType = GetInputType(g_staticParams.inputFile.szFileName);
-
-   if (InputType_UNKNOWN == g_staticParams.inputFile.iInputType)
-   {
-       return false;
-   }
-
-   // per request, perform quick check to validate file still exists
-   // to avoid creating stub output files in these cases.
-   FILE *fp;
-   if ( (fp=fopen(g_staticParams.inputFile.szFileName, "r"))==NULL)
-   {
-      string strErrorMsg = " Error - cannot read input file \"" + string(g_staticParams.inputFile.szFileName) + "\".\n";
-      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-      logerr(strErrorMsg);
-      return false;
-   }
-   else
-   {
-      fclose(fp);
-   }
-
-#ifndef CRUX
-   if (bPreserveCallerBaseName)
-   {
-      // Keep caller-provided basename (e.g. CometPlus temporary spectrum routing).
-   }
-   else if (bUpdateBaseName) // set individual basename from input file
-   {
-      char *pStr;
-      int iLen = (int)strlen(g_staticParams.inputFile.szFileName);
-
-      strcpy(g_staticParams.inputFile.szBaseName, g_staticParams.inputFile.szFileName);
-
-      if ( (pStr = strrchr(g_staticParams.inputFile.szBaseName, '.')))
-         *pStr = '\0';
-
-      if (!STRCMP_IGNORE_CASE(g_staticParams.inputFile.szFileName + iLen - 9, ".mzXML.gz")
-            || !STRCMP_IGNORE_CASE(g_staticParams.inputFile.szFileName + iLen - 8, ".mzML.gz")
-            || !STRCMP_IGNORE_CASE(g_staticParams.inputFile.szFileName + iLen - 7, ".mgf.gz"))
-      {
-         if ( (pStr = strrchr(g_staticParams.inputFile.szBaseName, '.')))
-            *pStr = '\0';
-      }
-   }
-   else
-   {
-      strcpy(g_staticParams.inputFile.szBaseName, szTmpBaseName);  // set basename from command line
-   }
-#endif
-
-   return true;
-}
-
-static void SetMSLevelFilter(MSReader &mstReader)
-{
-   vector<MSSpectrumType> msLevel;
-
-   if (g_staticParams.options.iMSLevel == 3)
-      msLevel.push_back(MS3);
-   else if (g_staticParams.options.iMSLevel == 2)
-      msLevel.push_back(MS2);
-   else if (g_staticParams.options.iMSLevel == 1)
-      msLevel.push_back(MS1);
-
-   mstReader.setFilter(msLevel);
-}
-
-// Allocate memory for the _pResults struct for each g_pvQuery entry.
-static bool AllocateResultsMem()
-{
-   for (std::vector<Query*>::iterator it = g_pvQuery.begin(); it != g_pvQuery.end(); ++it)
-   {
-      Query* pQuery = *it;
-
-      try
-      {
-         pQuery->_pResults = new Results[g_staticParams.options.iNumStored];
-      }
-      catch (std::bad_alloc& ba)
-      {
-         string strErrorMsg = " Error - new(_pResults[]). bad_alloc: \"" + std::string(ba.what()) + "\".\n";
-         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-         logerr(strErrorMsg);
-         return false;
-      }
-
-      if (g_staticParams.options.iDecoySearch==2)
-      {
-         try
-         {
-            pQuery->_pDecoys = new Results[g_staticParams.options.iNumStored];
-         }
-         catch (std::bad_alloc& ba)
-         {
-            string strErrorMsg = " Error - new(_pDecoys[]). bad_alloc: " + std::string(ba.what()) + "\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            return false;
-         }
-      }
-
-      pQuery->iMatchPeptideCount = 0;
-      pQuery->iDecoyMatchPeptideCount = 0;
-
-      for (int j=0; j<g_staticParams.options.iNumStored; ++j)
-      {
-         pQuery->_pResults[j].dPepMass = 0.0;
-         pQuery->_pResults[j].dExpect = 999;
-         pQuery->_pResults[j].fScoreSp = 0.0;
-         pQuery->_pResults[j].fXcorr = (float)g_staticParams.options.dMinimumXcorr;
-         pQuery->_pResults[j].fAScorePro = 0.0;
-         pQuery->_pResults[j].usiLenPeptide = 0;
-         pQuery->_pResults[j].usiRankSp = 0;
-         pQuery->_pResults[j].usiMatchedIons = 0;
-         pQuery->_pResults[j].usiTotalIons = 0;
-         pQuery->_pResults[j].szPeptide[0] = '\0';
-         pQuery->_pResults[j].strSingleSearchProtein.clear();
-         pQuery->_pResults[j].sAScoreProSiteScores.clear();
-         pQuery->_pResults[j].pWhichProtein.clear();
-         pQuery->_pResults[j].sPeffOrigResidues.clear();
-         pQuery->_pResults[j].iPeffOrigResiduePosition = -9;
-         memset(pQuery->iXcorrHistogram, 0, sizeof(pQuery->iXcorrHistogram));
-
-         if (g_staticParams.options.iDecoySearch)
-            pQuery->_pResults[j].pWhichDecoyProtein.clear();
-
-         if (g_staticParams.options.iDecoySearch==2)
-         {
-            pQuery->_pDecoys[j].dPepMass = 0.0;
-            pQuery->_pDecoys[j].dExpect = 999;
-            pQuery->_pDecoys[j].fScoreSp = 0.0;
-            pQuery->_pDecoys[j].fXcorr = (float)g_staticParams.options.dMinimumXcorr;
-            pQuery->_pDecoys[j].fAScorePro = 0.0;
-            pQuery->_pDecoys[j].usiLenPeptide = 0;
-            pQuery->_pDecoys[j].usiRankSp = 0;
-            pQuery->_pDecoys[j].usiMatchedIons = 0;
-            pQuery->_pDecoys[j].usiTotalIons = 0;
-            pQuery->_pDecoys[j].szPeptide[0] = '\0';
-            pQuery->_pDecoys[j].strSingleSearchProtein.clear();
-            pQuery->_pDecoys[j].sAScoreProSiteScores.clear();
-            pQuery->_pDecoys[j].pWhichProtein.clear();
-            pQuery->_pDecoys[j].sPeffOrigResidues.clear();
-            pQuery->_pDecoys[j].iPeffOrigResiduePosition = -9;
-         }
-      }
-   }
-
-   return true;
-}
-
-// Allocate memory for the _pSpecLibResults struct for each g_pvQueryMS1 entry.
-static bool AllocateResultsMemMS1()
-{
-/*
-   for (std::vector<QueryMS1*>::iterator it = g_pvQueryMS1.begin(); it != g_pvQueryMS1.end(); ++it)
-   {
-      QueryMS1* pQueryMS1 = *it;
-
-      try
-      {
-         pQueryMS1->_pSpecLibResultsMS1 = new SpecLibResultsMS1[g_staticParams.options.iNumStored];
-      }
-      catch (std::bad_alloc& ba)
-      {
-         string strErrorMsg = " Error - new(_pSpecLibResults[]). bad_alloc: " + std::string(ba.what()) + "\n";
-         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-         logerr(strErrorMsg);
-         return false;
-      }
-      for (int j=0; j<g_staticParams.options.iNumStored; ++j)
-      {
-         pQueryMS1->_pSpecLibResultsMS1[j].fXcorr = (float)g_staticParams.options.dMinimumXcorr;
-         pQueryMS1->_pSpecLibResultsMS1[j].fCn = 0;
-         pQueryMS1->_pSpecLibResultsMS1[j].fRTime = 0;
-      }
-
-   }
-*/
-   return true;
-}
-
-static bool compareByPeptideMass(Query const* a, Query const* b)
-{
-   return (a->_pepMassInfo.dExpPepMass < b->_pepMassInfo.dExpPepMass);
-}
-
-static bool compareByMangoIndex(Query const* a, Query const* b)
-{
-   return (a->dMangoIndex < b->dMangoIndex);
-}
-
-static bool compareByScanNumber(Query const* a, Query const* b)
-{
-   // sort by charge state if same scan number
-   if (a->_spectrumInfoInternal.iScanNumber == b->_spectrumInfoInternal.iScanNumber)
-      return (a->_spectrumInfoInternal.usiChargeState < b->_spectrumInfoInternal.usiChargeState);
-   return (a->_spectrumInfoInternal.iScanNumber < b->_spectrumInfoInternal.iScanNumber);
-}
-
 static bool ValidateOutputFormat()
 {
    if (!g_staticParams.options.bOutputSqtStream
@@ -613,41 +183,17 @@ static bool ValidateSequenceDatabaseFile()
 {
    FILE *fpcheck;
 
-   if (g_bCometPlusMultiIdxMode && g_vCometPlusDatabaseList.size() > 1)
-   {
-      g_bIdxNoFasta = true;
-      g_staticParams.options.bCreateFragmentIndex = false;
-
-      for (size_t i = 0; i < g_vCometPlusDatabaseList.size(); ++i)
-      {
-         const string& sDbPath = g_vCometPlusDatabaseList.at(i);
-         if (sDbPath.length() < 4 || STRCMP_IGNORE_CASE(sDbPath.c_str() + sDbPath.length() - 4, ".idx"))
-         {
-            string strErrorMsg = " Error - multi-idx mode requires .idx database entries. Invalid entry: \""
-               + sDbPath + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            return false;
-         }
-
-         if ((fpcheck = fopen(sDbPath.c_str(), "r")) == NULL)
-         {
-            string strErrorMsg = " Error - cannot read index database file \"" + sDbPath + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            return false;
-         }
-         fclose(fpcheck);
-      }
-
-      return true;
-   }
-
    // open FASTA for retrieving protein names
    string sTmpDB = g_staticParams.databaseInfo.szDatabase;
 
-   if (!strcmp(g_staticParams.databaseInfo.szDatabase + strlen(g_staticParams.databaseInfo.szDatabase) - 4, ".idx"))
+   size_t databaseLen = strlen(g_staticParams.databaseInfo.szDatabase);
+   // strcmp returns 0 (falsy) when the suffix IS ".idx" -- negate it so the erase actually
+   // runs on an .idx input (stripping the extension to get the plain FASTA name) instead of
+   // on every non-.idx input, which truncated a real FASTA path's last 4 characters. Inert
+   // today: sTmpDB only ever feeds g_bIdxNoFasta below, which has no readers.
+   if (databaseLen >= 4 && !strcmp(g_staticParams.databaseInfo.szDatabase + strlen(g_staticParams.databaseInfo.szDatabase) - 4, ".idx"))
       sTmpDB = sTmpDB.erase(sTmpDB.size() - 4); // need plain fasta if indexdb input
+
    if ((fpcheck = fopen(sTmpDB.c_str(), "r")) == NULL)
    {
       g_bIdxNoFasta = true;  // .idx database but corresponding fasta not found
@@ -660,7 +206,7 @@ static bool ValidateSequenceDatabaseFile()
 
    // if .idx database specified but does not exist, first see if corresponding
    // fasta exists and if it does, create the .idx file
-   if (strstr(g_staticParams.databaseInfo.szDatabase + strlen(g_staticParams.databaseInfo.szDatabase) - 4, ".idx"))
+   if (databaseLen >= 4 &&  strstr(g_staticParams.databaseInfo.szDatabase + strlen(g_staticParams.databaseInfo.szDatabase) - 4, ".idx"))
    {
       if ((fpcheck=fopen(g_staticParams.databaseInfo.szDatabase, "r")) == NULL)
       {
@@ -678,14 +224,38 @@ static bool ValidateSequenceDatabaseFile()
          else
          {
             fclose(fpcheck);
-            g_staticParams.options.bCreateFragmentIndex = true;  // set to true to make the index
+
+            // The .idx doesn't exist yet, so there's nothing to read a mode from --
+            // index_search_type is the only remaining consumer of that parameter
+            // (docs/20260811_restore_idx_header_mods.md): it picks which format to
+            // auto-build here. Once written, the file records its own mode in its
+            // IndexSearchType: header line and no parameter is needed to search it
+            // (see the "file already exists" branch below).
+            if (g_staticParams.options.iIndexSearchType == 0)
+            {
+               g_staticParams.options.bCreatePeptideIndex = true;
+               g_staticParams.iDbType = DbType::PI_DB;
+            }
+            else
+            {
+               g_staticParams.options.bCreateFragmentIndex = true;  // set to true to make the index
+               g_staticParams.iDbType = DbType::FI_DB;
+            }
             return true;
          }
       }
-
-      fclose(fpcheck);
-      g_staticParams.options.bCreateFragmentIndex = false;
-      return true;
+      else
+      {
+         // The file already exists, so it's self-describing: g_staticParams.iDbType was
+         // already set from its own IndexSearchType: header line by InitializeStaticParams()
+         // (which always runs before this function -- see its ".idx extension" block), via
+         // CometPeptideIndex::ParsePeptideIndexHeader(). No index_search_type parameter is
+         // consulted here.
+         fclose(fpcheck);
+         g_staticParams.options.bCreateFragmentIndex = false;
+         g_staticParams.options.bCreatePeptideIndex = false;
+         return true;
+      }
    }
 
 #ifndef WIN32
@@ -769,8 +339,8 @@ static bool ValidatePeptideLengthRange()
          && g_staticParams.options.peptideLengthRange.iEnd != 0)
    {
       string strErrorMsg = " Error - peptide length range set as "
-         + std::to_string(g_staticParams.options.scanRange.iStart) + " to "
-         + std::to_string(g_staticParams.options.scanRange.iEnd)
+         + std::to_string(g_staticParams.options.peptideLengthRange.iStart) + " to "
+         + std::to_string(g_staticParams.options.peptideLengthRange.iEnd)
          + ".\n The maximum length must be >= to the minimum length.\n";
       g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
       logerr(strErrorMsg);
@@ -790,32 +360,36 @@ CometSearchManager::CometSearchManager() :
    singleSearchInitializationComplete(false),
    singleSearchMS1InitializationComplete(false),
    staticParamsInitializationComplete(false),
-   singleSearchThreadCount(1)
+   m_bRTSIndexBuild(false)
 {
    CometPlusResetMultiDBState();
-
    // Initialize the mutexes we'll use to protect global data.
-   Threading::CreateMutex(&g_pvQueryMutex);
+   Threading::InitMutex(&g_pvQueryMutex);
 
    // Initialize the mutexes we'll use to protect DBIndex.
-   Threading::CreateMutex(&g_pvDBIndexMutex);
+   Threading::InitMutex(&g_pvDBIndexMutex);
 
    // Initialize the mutex we'll use to protect the preprocess memory pool
-   Threading::CreateMutex(&g_preprocessMemoryPoolMutex);
+   Threading::InitMutex(&g_preprocessMemoryPoolMutex);
 
-   // Initialize the mutex we'll use to protect the search memory pool
-   Threading::CreateMutex(&g_searchMemoryPoolMutex);
+   // Initialize the mutex we'll use to protect the MS1 RT aligner
+   Threading::InitMutex(&g_ms1AlignerMutex);
 
    // Initialize the Comet version
    SetParam("# comet_version", comet_version, comet_version);
    _tp = new ThreadPool();
+
+   // Wire up the error handler so that uncaught exceptions in thread pool
+   // tasks are propagated to g_cometStatus for the main thread to detect.
+   _tp->setErrorHandler([](const std::string& strErrorMsg) {
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      });
 }
 
 CometSearchManager::~CometSearchManager()
 {
    CometPlusResetMultiDBState();
-
-   // Destroy the mutex we used to protect g_pvQuery.
+   // Destroy the mutex we used to protect g_pvQueryMutex.
    Threading::DestroyMutex(g_pvQueryMutex);
 
    // Destroy the mutex we used to protect g_pvDBIndex.
@@ -824,17 +398,75 @@ CometSearchManager::~CometSearchManager()
    // Destroy the mutex we used to protect the preprocess memory pool
    Threading::DestroyMutex(g_preprocessMemoryPoolMutex);
 
-   // Destroy the mutex we used to protect the search memory pool
-   Threading::DestroyMutex(g_searchMemoryPoolMutex);
+   // Destroy the mutex we used to protect the MS1 RT aligner
+   Threading::DestroyMutex(g_ms1AlignerMutex);
 
-   //std::vector calls destructor of every element it contains when clear() is called
+   // g_pvInputFiles/_mapStaticParams are containers OF POINTERS (vector<InputFileInfo*>,
+   // map<string, CometParam*>) -- clear() destroys the pointers themselves, not what they
+   // point to (unlike a container of by-value objects, where the comment this replaces
+   // would have been correct). AddInputFiles()/SetParam() are the only places these
+   // pointers are ever created (Comet.cpp's ParseCmdLine() new's the InputFileInfo but
+   // never deletes it, handing ownership to whichever CometSearchManager it's added to;
+   // CometWrapper's AddInputFiles() likewise hands over deep copies it makes purely for
+   // this container -- it must NEVER pass the InputFileInfoWrapper-owned pointers
+   // themselves, which their managed wrappers also delete), so freeing them here
+   // doesn't risk a double-free.
+   for (InputFileInfo* p : g_pvInputFiles)
+      delete p;
    g_pvInputFiles.clear();
 
+   for (auto& kv : _mapStaticParams)
+      delete kv.second;
    _mapStaticParams.clear();
 
    if (_tp != NULL)
       delete _tp;
    _tp = NULL;
+}
+
+// Appends to g_staticParams.szMod[512], bounded by its remaining space. The chain of
+// sprintf(szMod + strlen(szMod), ...) calls this replaces below had no such bound: with a
+// fully-populated 15-variable-mod (some with multi-character szVarModChar) + several
+// static-mod + long-enzyme-name config, the cumulative appended length can exceed 512 bytes,
+// overflowing this fixed global buffer. Truncates rather than errors, matching szMod's
+// existing role as a display/output string (sqt header), not search-correctness state.
+static void AppendSzMod(const char* fmt, ...)
+{
+   size_t len = strlen(g_staticParams.szMod);
+   if (len >= sizeof(g_staticParams.szMod) - 1)
+      return;
+
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf(g_staticParams.szMod + len, sizeof(g_staticParams.szMod) - len, fmt, args);
+   va_end(args);
+}
+
+// Shared by InitializeStaticParams() (FiStrategy::finalize()'s free-then-reinit path on a
+// second FI_DB search in the same process) and CreateFragmentIndex() (the first-run path):
+// both need this exact allocation. +1: ReadPrecursors() clamps its fill range to
+// BIN(dPeptideMassHigh) inclusive, so the array needs a valid slot at that top index, not
+// just 0..BIN(...)-1.
+static bool AllocateIndexPrecursors()
+{
+   int iNumBins = BIN(g_staticParams.options.dPeptideMassHigh) + 1;
+
+   g_bIndexPrecursors = (bool*)malloc(iNumBins * sizeof(bool));
+   if (g_bIndexPrecursors == NULL)
+   {
+      printf("\n Error cannot allocate memory for g_bIndexPrecursors(%d)\n", iNumBins);
+      return false;
+   }
+
+   for (int x = 0; x < iNumBins; ++x)
+   {
+      if (g_pvInputFiles.size() == 0 || g_staticParams.options.iFragIndexSkipReadPrecursors)
+         g_bIndexPrecursors[x] = true;  // if RTS search, no input file to read precursors from so all precursors are valid
+      else
+         g_bIndexPrecursors[x] = false; // set all precursors as invalid; valid precursors will be determined in ReadPrecursors
+   }
+
+   return true;
 }
 
 bool CometSearchManager::InitializeStaticParams()
@@ -846,39 +478,55 @@ bool CometSearchManager::InitializeStaticParams()
    DoubleRange doubleRangeData;
 
    if (staticParamsInitializationComplete)
-      return true;
+   {
+      // FiStrategy::finalize() frees g_bIndexPrecursors and nulls it out at the end of
+      // every FI_DB search specifically so a subsequent search in the same process
+      // rebuilds it -- but staticParamsInitializationComplete is intentionally never
+      // reset (re-running the rest of this function on a second call risks double-
+      // applying cumulative state such as static-mod residue-mass deltas), so the
+      // one-time allocation block below never gets a second chance to run and the
+      // second FI_DB search null-derefs on g_bIndexPrecursors. Re-run just that
+      // allocation here, using whatever param values are already live in
+      // g_staticParams (a second SetParam("peptide_mass_high", ...) between searches
+      // is silently ignored either way, same as every other post-first-search param
+      // change under this one-shot design).
+      if (g_staticParams.iDbType == DbType::FI_DB && g_bIndexPrecursors == NULL)
+      {
+         if (!AllocateIndexPrecursors())
+            return false;
+      }
 
-   CometPlusResetMultiDBState();
+      return true;
+   }
 
    if (GetParamValue("database_name", strData))
       strcpy(g_staticParams.databaseInfo.szDatabase, strData.c_str());
 
+   // CometPlus may provide a newline-separated database list.  Keep the
+   // upstream single-database parameter as the first entry so all existing
+   // strategy code continues to use its normal database path.
+   CometPlusResetMultiDBState();
    if (GetParamValue("database_name_list", strData))
       g_vCometPlusDatabaseList = CometPlusSplitDatabaseList(strData);
-
    string sCometPlusMode;
    if (GetParamValue("cometplus_multi_db_mode", sCometPlusMode))
    {
       g_bCometPlusMultiDbMode = (sCometPlusMode == "multi_fasta" || sCometPlusMode == "multi_idx");
       g_bCometPlusMultiIdxMode = (sCometPlusMode == "multi_idx");
    }
-
-   if (!g_vCometPlusDatabaseList.empty())
+   if (g_vCometPlusDatabaseList.size() > 1)
    {
-      g_bCometPlusMultiDbMode = (g_vCometPlusDatabaseList.size() > 1);
-
+      g_bCometPlusMultiDbMode = true;
       if (g_bCometPlusMultiIdxMode)
-      {
-         strcpy(g_staticParams.databaseInfo.szDatabase, g_vCometPlusDatabaseList.at(0).c_str());
-      }
+         strcpy(g_staticParams.databaseInfo.szDatabase, g_vCometPlusDatabaseList.front().c_str());
    }
-
-   if (g_vCometPlusDatabaseList.size() <= 1)
+   else
+   {
       g_bCometPlusMultiIdxMode = false;
-
-   int iCometPlusNovelOutputOnly = 0;
-   if (GetParamValue("cometplus_novel_output_only", iCometPlusNovelOutputOnly))
-      CometPlusSetNovelOutputOnly(iCometPlusNovelOutputOnly != 0);
+   }
+   int iNovelOutputOnly = 0;
+   if (GetParamValue("cometplus_novel_output_only", iNovelOutputOnly))
+      CometPlusSetNovelOutputOnly(iNovelOutputOnly != 0);
 
    if (GetParamValue("decoy_prefix", strData))
    {
@@ -890,7 +538,7 @@ bool CometSearchManager::InitializeStaticParams()
    if (GetParamValue("spectral_library_name", strData))
       g_staticParams.speclibInfo.strSpecLibFile = strData;
 
-   if (GetParamValue("spectraL_library_ms_level", iIntData))
+   if (GetParamValue("spectral_library_ms_level", iIntData))
    {
       // FIX add check that input value is some sane range
       g_staticParams.options.iSpecLibMSLevel = iIntData;
@@ -910,6 +558,9 @@ bool CometSearchManager::InitializeStaticParams()
 
    if (GetParamValue("peff_obo", strData))
       strcpy(g_staticParams.peffInfo.szPeffOBO, strData.c_str());
+
+   if (GetParamValue("compoundmods_file", strData))
+      g_staticParams.variableModParameters.sCompoundModsFile = strData;
 
    GetParamValue("peff_format", g_staticParams.peffInfo.iPeffSearch);
 
@@ -1181,6 +832,25 @@ bool CometSearchManager::InitializeStaticParams()
          g_staticParams.options.bCreatePeptideIndex = true;
    }
 
+   // docs/20260730_PI_reduction.md Phase 0: which search mode (PI_DB or FI_DB) to run
+   // against an existing unified .idx file. 0=PI_DB, 1=FI_DB; unset (-1) defaults to FI_DB
+   // at the point of use, matching the pre-unification default for a plain ".idx specified
+   // but ambiguous" case. RTS sets this via the corresponding RealtimeSearch.exe CLI
+   // argument, since it never loads comet.params.
+   if (GetParamValue("index_search_type", iIntData))
+   {
+      // -1 = not set (what comet -q writes): the default, a fragment ion index for an
+      // auto-build and never a warning. 0/1 express intent.
+      if (iIntData != -1 && iIntData != 0 && iIntData != 1)
+      {
+         char szMsg[256];
+         snprintf(szMsg, sizeof(szMsg), " Warning - index_search_type = %d is not -1, 0 or 1; using the default (-1, not set).\n", iIntData);
+         logout(szMsg);
+         iIntData = -1;
+      }
+      g_staticParams.options.iIndexSearchType = iIntData;
+   }
+
    GetParamValue("max_iterations", g_staticParams.options.lMaxIterations);
 
    GetParamValue("max_index_runtime", g_staticParams.options.iMaxIndexRunTime);
@@ -1270,7 +940,7 @@ bool CometSearchManager::InitializeStaticParams()
    if (GetParamValue("add_J_user_amino_acid", dDoubleData))
       g_staticParams.staticModifications.pdStaticMods[(int)'J'] = dDoubleData;
 
-   if (GetParamValue("add_U_user_amino_acid", dDoubleData))
+   if (GetParamValue("add_U_selenocysteine", dDoubleData))
       g_staticParams.staticModifications.pdStaticMods[(int)'U'] = dDoubleData;
 
    if (GetParamValue("add_X_user_amino_acid", dDoubleData))
@@ -1432,7 +1102,7 @@ bool CometSearchManager::InitializeStaticParams()
    if (GetParamValue("set_Z_user_amino_acid", dDoubleData))
    {
       if (dDoubleData != 0.0)
-         g_staticParams.massUtility.pdAAMassUser[(int)'X'] = dDoubleData;
+         g_staticParams.massUtility.pdAAMassUser[(int)'Z'] = dDoubleData;
    }
 
    if (GetParamValue("fragindex_min_fragmentmass", dDoubleData))
@@ -1773,11 +1443,68 @@ bool CometSearchManager::InitializeStaticParams()
       }
    }
 
+   // variable_modNN fields 5 (term_distance) and 6 (which_term) restrict where a mod may go
+   // (CometData.h VarMods).  The one idiom with an exact terminal-code equivalent -- 'n' with
+   // distance 0 from the protein N-terminus, or 'c' with distance 0 from the protein
+   // C-terminus -- is rewritten to '^' / '$' here: identical on the plain-FASTA path, and on
+   // the FI/PI path the terminal-code form is what the permuter places exactly.  A slot that
+   // is only that terminal code then has nothing left to restrict and gets the default
+   // fields back; a slot that also lists residues keeps them, since they restrict the
+   // residues too.  Other restrictions are left in place for the search paths to apply.
+   for (int i=0; i<VMODS; ++i)
+   {
+      VarMods& vm = g_staticParams.variableModParameters.varModList[i];
+
+      if (isEqual(vm.dVarModMass, 0.0) || vm.szVarModChar[0] == '-' || vm.szVarModChar[0] == '\0')
+      {
+         vm.iVarModTermDistance = -1;
+         vm.iWhichTerm = 0;
+         continue;
+      }
+
+      // Reject values no search path defines: term_distance below -2, or a distance rule
+      // (term_distance >= 0) naming a terminus other than 0-3. Accepting them silently
+      // gave different results on FASTA, FI/PI and AScorePro.
+      if (vm.iVarModTermDistance < -2 || (vm.iVarModTermDistance >= 0 && (vm.iWhichTerm < 0 || vm.iWhichTerm > 3)))
+      {
+         char szErr[256];
+         snprintf(szErr, sizeof(szErr), " Error - variable_mod%02d (%s): invalid term_distance/which_term \"%d %d\";"
+               " term_distance must be -2, -1 or >= 0, and which_term 0-3 (0 = protein N,"
+               " 1 = protein C, 2 = peptide N, 3 = peptide C).\n",
+               i + 1, vm.szVarModChar, vm.iVarModTermDistance, vm.iWhichTerm);
+         string strErrorMsg = szErr;
+         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+         logerr(strErrorMsg);
+         return false;
+      }
+
+      if (vm.iVarModTermDistance == 0 && (vm.iWhichTerm == 0 || vm.iWhichTerm == 1))
+      {
+         const char cFrom = (vm.iWhichTerm == 0) ? 'n' : 'c';
+         const char cTo   = (vm.iWhichTerm == 0) ? '^' : '$';
+         bool bOtherChars = false;   // residues, or the other terminus' code, still use the fields
+
+         for (char* p = vm.szVarModChar; *p; ++p)
+         {
+            if (*p == cFrom)
+               *p = cTo;
+            else if (*p != cTo)
+               bOtherChars = true;
+         }
+
+         if (!bOtherChars)
+         {
+            vm.iVarModTermDistance = -1;
+            vm.iWhichTerm = 0;
+         }
+      }
+   }
+
+
    // reduce variable modifications if entries are the same
    for (int i=0; i<VMODS; ++i)
    {
-      if (!isEqual(g_staticParams.variableModParameters.varModList[i].dVarModMass, 0.0)
-            && g_staticParams.variableModParameters.varModList[i].iVarModTermDistance == -1)
+      if (!isEqual(g_staticParams.variableModParameters.varModList[i].dVarModMass, 0.0))
       {
          g_staticParams.variableModParameters.bRareVarModPresent = true;
       }
@@ -1785,7 +1512,7 @@ bool CometSearchManager::InitializeStaticParams()
       if (!isEqual(g_staticParams.variableModParameters.varModList[i].dVarModMass, 0.0)
             && (g_staticParams.variableModParameters.varModList[i].szVarModChar[0]!='-'))
       {
-         for (int ii=i+1; ii<VMODS-1; ++ii)
+         for (int ii=i+1; ii<VMODS; ++ii)
          {
             if (!isEqual(g_staticParams.variableModParameters.varModList[ii].dVarModMass, 0.0)
                   && (g_staticParams.variableModParameters.varModList[ii].szVarModChar[0]!='-'))
@@ -1800,9 +1527,9 @@ bool CometSearchManager::InitializeStaticParams()
                      && (g_staticParams.variableModParameters.varModList[i].iBinaryMod == g_staticParams.variableModParameters.varModList[ii].iBinaryMod)
                      && (g_staticParams.variableModParameters.varModList[i].iMaxNumVarModAAPerMod == g_staticParams.variableModParameters.varModList[ii].iMaxNumVarModAAPerMod)
                      && (g_staticParams.variableModParameters.varModList[i].iMinNumVarModAAPerMod == g_staticParams.variableModParameters.varModList[ii].iMinNumVarModAAPerMod)
+                     && (g_staticParams.variableModParameters.varModList[i].iRequireThisMod == g_staticParams.variableModParameters.varModList[ii].iRequireThisMod)
                      && (g_staticParams.variableModParameters.varModList[i].iVarModTermDistance == g_staticParams.variableModParameters.varModList[ii].iVarModTermDistance)
                      && (g_staticParams.variableModParameters.varModList[i].iWhichTerm == g_staticParams.variableModParameters.varModList[ii].iWhichTerm)
-                     && (g_staticParams.variableModParameters.varModList[i].iRequireThisMod == g_staticParams.variableModParameters.varModList[ii].iRequireThisMod)
                      &&  g_staticParams.variableModParameters.varModList[i].iRequireThisMod != -1)
                {
                   // everything the same merge the modifications
@@ -1829,7 +1556,7 @@ bool CometSearchManager::InitializeStaticParams()
       if (!isEqual(g_staticParams.variableModParameters.varModList[i].dVarModMass, 0.0)
             && (g_staticParams.variableModParameters.varModList[i].szVarModChar[0]!='-'))
       {
-         sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "(%s%c %+0.6f) ",
+         AppendSzMod("(%s%c %+0.6f) ",
                g_staticParams.variableModParameters.varModList[i].szVarModChar,
                g_staticParams.variableModParameters.cModCode[i],
                g_staticParams.variableModParameters.varModList[i].dVarModMass);
@@ -1838,22 +1565,31 @@ bool CometSearchManager::InitializeStaticParams()
 
          g_staticParams.variableModParameters.varModList[i].bUseMod = true;
 
-         if (strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, 'n'))
+         // Terminal codes in the residue string: 'n'/'c' = any peptide terminus,
+         // '^'/'$' = protein N-/C-terminus only.  'n' together with '^' is just 'n'.
          {
-            g_staticParams.variableModParameters.varModList[i].bNtermMod = true;
-            g_staticParams.variableModParameters.bVarTermModSearch = true;
+            bool bPepN  = strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, 'n') != NULL;
+            bool bProtN = strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, '^') != NULL;
+            bool bPepC  = strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, 'c') != NULL;
+            bool bProtC = strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, '$') != NULL;
 
-            if (g_staticParams.variableModParameters.varModList[i].iWhichTerm == 0)
-               g_staticParams.variableModParameters.bVarProteinNTermMod = true;
-         }
+            if (bPepN || bProtN)
+            {
+               g_staticParams.variableModParameters.varModList[i].bNtermMod = true;
+               g_staticParams.variableModParameters.varModList[i].bProteinNtermOnly = (bProtN && !bPepN);
+               g_staticParams.variableModParameters.bVarTermModSearch = true;
+               if (bProtN && !bPepN)
+                  g_staticParams.variableModParameters.bVarProteinNTermMod = true;
+            }
 
-         if (strchr(g_staticParams.variableModParameters.varModList[i].szVarModChar, 'c'))
-         {
-            g_staticParams.variableModParameters.varModList[i].bCtermMod = true;
-            g_staticParams.variableModParameters.bVarTermModSearch = true;
-
-            if (g_staticParams.variableModParameters.varModList[i].iWhichTerm == 1)
-               g_staticParams.variableModParameters.bVarProteinCTermMod = true;
+            if (bPepC || bProtC)
+            {
+               g_staticParams.variableModParameters.varModList[i].bCtermMod = true;
+               g_staticParams.variableModParameters.varModList[i].bProteinCtermOnly = (bProtC && !bPepC);
+               g_staticParams.variableModParameters.bVarTermModSearch = true;
+               if (bProtC && !bPepC)
+                  g_staticParams.variableModParameters.bVarProteinCTermMod = true;
+            }
          }
 
          if (g_staticParams.variableModParameters.varModList[i].iBinaryMod)
@@ -1867,6 +1603,35 @@ bool CometSearchManager::InitializeStaticParams()
       }
    }
 
+   // CometPostAnalysis.cpp's sequence handoff to AScorePro
+   // (`std::to_string(piVarModSites[i])`) embeds a raw mod-slot number (1-15) per
+   // modified residue directly into the peptide-string encoding it hands over, and
+   // AScorePro's single-char-per-position parser can't distinguish a two-digit slot
+   // number (e.g. "12") from two consecutive single-digit ones -- silently
+   // mis-localizing/corrupting mod sites onto the wrong slot's mass (see the review
+   // write-up this guard was added for). The ambiguity only exists for two-digit slot
+   // numbers: slots 1-9 encode as a single digit that round-trips exactly against
+   // SetAScoreOptions()'s registered symbols, so only variable_mod10-15 are refused.
+   // Loudly refuse that combination instead of letting it silently corrupt results.
+   if (g_staticParams.options.iPrintAScoreProScore != 0)
+   {
+      for (int i = 9; i < VMODS; ++i)   // variable_mod10 (index 9) .. variable_mod15 (index 14)
+      {
+         if (!isEqual(g_staticParams.variableModParameters.varModList[i].dVarModMass, 0.0)
+               && (g_staticParams.variableModParameters.varModList[i].szVarModChar[0] != '-'))
+         {
+            string strErrorMsg = " Error - print_ascorepro_score is enabled but variable_mod"
+               + to_string(i + 1)
+               + " is active; AScorePro localization is only supported for variable_mod01"
+               + " through variable_mod09. Disable print_ascorepro_score or remove/renumber"
+               + " the higher-numbered variable mod(s).\n";
+            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+            logerr(strErrorMsg);
+            return false;
+         }
+      }
+   }
+
    if (g_staticParams.options.iNumPeptideOutputLines < 1)
       g_staticParams.options.iNumPeptideOutputLines = 1;
 
@@ -1876,25 +1641,25 @@ bool CometSearchManager::InitializeStaticParams()
 
    if (!isEqual(g_staticParams.staticModifications.dAddCterminusPeptide, 0.0))
    {
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "+ct=%0.6f ",
+      AppendSzMod("+ct=%0.6f ",
             g_staticParams.staticModifications.dAddCterminusPeptide);
    }
 
    if (!isEqual(g_staticParams.staticModifications.dAddNterminusPeptide, 0.0))
    {
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "+nt=%0.6f ",
+      AppendSzMod("+nt=%0.6f ",
             g_staticParams.staticModifications.dAddNterminusPeptide);
    }
 
    if (!isEqual(g_staticParams.staticModifications.dAddCterminusProtein, 0.0))
    {
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "+ctprot=%0.6f ",
+      AppendSzMod("+ctprot=%0.6f ",
             g_staticParams.staticModifications.dAddCterminusProtein);
    }
 
    if (!isEqual(g_staticParams.staticModifications.dAddNterminusProtein, 0.0))
    {
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "+ntprot=%0.6f ",
+      AppendSzMod("+ntprot=%0.6f ",
             g_staticParams.staticModifications.dAddNterminusProtein);
    }
 
@@ -1902,7 +1667,7 @@ bool CometSearchManager::InitializeStaticParams()
    {
       if (!isEqual(g_staticParams.staticModifications.pdStaticMods[i], 0.0))
       {
-         sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "%c=%0.6f ", i,
+         AppendSzMod("%c=%0.6f ", i,
                g_staticParams.massUtility.pdAAMassParent[i] += g_staticParams.staticModifications.pdStaticMods[i]);
          g_staticParams.massUtility.pdAAMassFragment[i] += g_staticParams.staticModifications.pdStaticMods[i];
       }
@@ -1922,14 +1687,14 @@ bool CometSearchManager::InitializeStaticParams()
       if (g_staticParams.options.iEnzymeTermini != 2)
          sprintf(szTmp, ":%d", g_staticParams.options.iEnzymeTermini);
 
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "Enzyme:%s (%d%s)",
+      AppendSzMod("Enzyme:%s (%d%s)",
             g_staticParams.enzymeInformation.szSearchEnzymeName,
             g_staticParams.enzymeInformation.iAllowedMissedCleavage,
             szTmp);
    }
    else
    {
-      sprintf(g_staticParams.szMod + strlen(g_staticParams.szMod), "Enzyme:%s",
+      AppendSzMod("Enzyme:%s",
             g_staticParams.enzymeInformation.szSearchEnzymeName);
    }
 
@@ -1967,7 +1732,11 @@ bool CometSearchManager::InitializeStaticParams()
 
    g_massRange.uiMaxFragmentArrayIndex = BIN(g_staticParams.options.dFragIndexMaxMass) + 1;
 
-   // At this point, check extension to set whether index database or not
+   // At this point, check extension to set whether index database or not.  A
+   // multi-index CometPlus run validates all headers first, then lets the
+   // normal PI/FI strategy operate on the first index while the merged protein
+   // registry supplies output names.
+   size_t databaseLen = strlen(g_staticParams.databaseInfo.szDatabase);
    if (g_bCometPlusMultiIdxMode && g_vCometPlusDatabaseList.size() > 1)
    {
       string sErrorMsg;
@@ -1977,74 +1746,101 @@ bool CometSearchManager::InitializeStaticParams()
          logerr(sErrorMsg);
          return false;
       }
-
       if (g_vCometPlusIdxContexts.empty())
       {
-         string strErrorMsg = " Error - multi-idx mode requested but no index files were provided.\n";
-         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-         logerr(strErrorMsg);
+         sErrorMsg = " Error - multi-idx mode requested but no index files were provided.\n";
+         g_cometStatus.SetStatus(CometResult_Failed, sErrorMsg);
+         logerr(sErrorMsg);
          return false;
       }
-
-      g_staticParams.iIndexDb = g_vCometPlusIdxContexts.at(0).iIndexDbType;
-      if (g_staticParams.iIndexDb == 1
-         && (g_staticParams.options.iSpectrumBatchSize > FRAGINDEX_MAX_BATCHSIZE
-            || g_staticParams.options.iSpectrumBatchSize == 0))
-      {
+      g_staticParams.iDbType = (g_vCometPlusIdxContexts.front().iIndexDbType == 1)
+         ? DbType::FI_DB : DbType::PI_DB;
+      if (g_staticParams.iDbType == DbType::FI_DB
+            && (g_staticParams.options.iSpectrumBatchSize > FRAGINDEX_MAX_BATCHSIZE
+                || g_staticParams.options.iSpectrumBatchSize == 0))
          g_staticParams.options.iSpectrumBatchSize = FRAGINDEX_MAX_BATCHSIZE;
-      }
    }
-   else if (!strcmp(g_staticParams.databaseInfo.szDatabase + strlen(g_staticParams.databaseInfo.szDatabase) - 4, ".idx"))
+   else if (databaseLen >= 4 && !strcmp(g_staticParams.databaseInfo.szDatabase + databaseLen - 4, ".idx"))
    {
-      // Has .idx extension.  Now parse first line to see if peptide index or fragment index.
-      // either "Comet peptide index" or "Comet fragment ion index"
-      char szTmp[512];
+      // Has .idx extension. If the file doesn't exist yet, index_search_type
+      // (docs/20260811_restore_idx_header_mods.md) picks which format to auto-build; if it
+      // does exist, the file is self-describing -- ParsePeptideIndexHeader() below reads
+      // its IndexSearchType: line (and static/variable mod settings) directly, no parameter
+      // needed.
       FILE *fp;
 
-      // If .idx specified but does not exist, Comet will generate a fragment ion index
-      // for the search.
-      if ((fp = fopen(g_staticParams.databaseInfo.szDatabase, "r")) == NULL)
+      // If .idx specified but does not exist, Comet will generate the index for the search
+      // (both -i and -j build the same unified format; see CometPeptideIndex::WritePeptideIndex()).
+      if ( (fp=fopen(g_staticParams.databaseInfo.szDatabase, "r")) == NULL)
       {
-         g_staticParams.iIndexDb = 1;  // fragment ion index
+         g_staticParams.iDbType = (g_staticParams.options.iIndexSearchType == 0) ? DbType::PI_DB : DbType::FI_DB;
+
          if (g_staticParams.options.iSpectrumBatchSize > FRAGINDEX_MAX_BATCHSIZE || g_staticParams.options.iSpectrumBatchSize == 0)
             g_staticParams.options.iSpectrumBatchSize = FRAGINDEX_MAX_BATCHSIZE;
       }
       else
       {
-         if (fgets(szTmp, 512, fp) == NULL) // grab first line of peptide index
+         // Validates the magic string/version and sets g_staticParams.iDbType (plus static/
+         // variable mods) from the file's own header -- see ParsePeptideIndexHeader()'s
+         // doc comment.
+         if (!CometPeptideIndex::ParsePeptideIndexHeader(fp))
          {
-            string strErrorMsg = " Error - .idx file is blank?? \"" + std::string(g_staticParams.databaseInfo.szDatabase) + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
+            fclose(fp);
             return false;
          }
          fclose(fp);
 
-         if (!strncmp(szTmp, "Comet peptide index", 19))
+         // An explicit index_search_type that disagrees with the file's own type is ignored;
+         // say so, since the parameter reads like a search-mode switch (issue #132 comment).
+         // The comet -p template does not set the parameter, and RealtimeSearch sends it only
+         // when its argument was given, so a value here always expresses intent.
+         if (g_staticParams.options.iIndexSearchType != -1
+               && (g_staticParams.options.iIndexSearchType == 0) != (g_staticParams.iDbType == DbType::PI_DB))
          {
-            g_staticParams.iIndexDb = 2;  // peptide index
+            const bool bPI = (g_staticParams.iDbType == DbType::PI_DB);
+            char szMsg[SIZE_FILE + 256];
+            snprintf(szMsg, sizeof(szMsg), " Warning - index_search_type = %d is ignored: \"%s\" is a %s and its own"
+                  " IndexSearchType: header line decides. Delete the file or rebuild it with %s to change the type.\n",
+                  g_staticParams.options.iIndexSearchType, g_staticParams.databaseInfo.szDatabase,
+                  bPI ? "peptide index" : "fragment ion index", bPI ? "-i" : "-j");
+            logout(szMsg);
          }
-         else if (!strncmp(szTmp, "Comet fragment ion index", 24))
-         {
-            g_staticParams.iIndexDb = 1;  // fragment ion index
 
-            // if searching fragment index database, limit load of query spectra as no
-            // need to load all spectra into memory since querying spectra sequentially
-            if (g_staticParams.options.iSpectrumBatchSize > FRAGINDEX_MAX_BATCHSIZE || g_staticParams.options.iSpectrumBatchSize == 0)
-               g_staticParams.options.iSpectrumBatchSize = FRAGINDEX_MAX_BATCHSIZE;
-         }
-         else
-         {
-            string strErrorMsg = " Error - first line of database index file \""
-               + std::string(g_staticParams.databaseInfo.szDatabase) + "\" contains:\n" + std::string(szTmp) + "\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            return false;
-         }
+         // This clamp only matters for the legacy load-all-then-search-all path
+         // (PiStrategy falls back to it for Mango/speclib runs; see
+         // PiStrategy::executeBatch()) -- the fused path ignores iSpectrumBatchSize
+         // entirely in favor of its own thread-scaled flush threshold. Applies to both
+         // modes identically; no need to load all spectra into memory for either, since
+         // both query the index sequentially.
+         if (g_staticParams.options.iSpectrumBatchSize > FRAGINDEX_MAX_BATCHSIZE || g_staticParams.options.iSpectrumBatchSize == 0)
+            g_staticParams.options.iSpectrumBatchSize = FRAGINDEX_MAX_BATCHSIZE;
       }
    }
+   else if (g_staticParams.options.iIndexSearchType != -1
+         && !g_staticParams.options.bCreateFragmentIndex && !g_staticParams.options.bCreatePeptideIndex)
+   {
+      // Plain FASTA (or PEFF) search: the parameter has no effect here (it is never set by the
+      // comet -p template, so its presence expresses intent). A -i/-j build that agrees with
+      // the value stays quiet; one that disagrees warns in the branch below.
+      char szMsg[SIZE_FILE + 256];
+      snprintf(szMsg, sizeof(szMsg), " Warning - index_search_type = %d is ignored: \"%s\" is not an .idx file (plain FASTA"
+            " search). It only selects the index type to auto-build when database_name names an .idx file that does not exist yet.\n",
+            g_staticParams.options.iIndexSearchType, g_staticParams.databaseInfo.szDatabase);
+      logout(szMsg);
+   }
+   else if ((g_staticParams.options.bCreateFragmentIndex && g_staticParams.options.iIndexSearchType == 0)
+         || (g_staticParams.options.bCreatePeptideIndex && g_staticParams.options.iIndexSearchType == 1))
+   {
+      // Explicit -i/-j disagreeing with the parameter: the flag wins; say so now rather than at
+      // the first search of the resulting .idx.
+      const bool bFI = g_staticParams.options.bCreateFragmentIndex;
+      char szMsg[256];
+      snprintf(szMsg, sizeof(szMsg), " Warning - index_search_type = %d is overridden by %s: building a %s.\n",
+            g_staticParams.options.iIndexSearchType, bFI ? "-i" : "-j", bFI ? "fragment ion index" : "peptide index");
+      logout(szMsg);
+   }
 
-   if (g_staticParams.options.bCreateFragmentIndex && g_staticParams.iIndexDb)
+   if (g_staticParams.options.bCreateFragmentIndex && g_staticParams.iDbType != DbType::FASTA_DB)
    {
       string strErrorMsg = " Error - input database already indexed: \"" + std::string(g_staticParams.databaseInfo.szDatabase) + "\".\n";
       g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
@@ -2052,28 +1848,24 @@ bool CometSearchManager::InitializeStaticParams()
       return false;
    }
 
-   if (g_staticParams.iIndexDb == 1)
+   if (g_staticParams.iDbType == DbType::FI_DB)
    {
-      g_bIndexPrecursors = (bool*)malloc(BIN(g_staticParams.options.dPeptideMassHigh) * sizeof(bool));
-      if (g_bIndexPrecursors == NULL)
-      {
-         printf("\n Error cannot allocate memory for g_bIndexPrecursors(%d)\n", BIN(g_staticParams.options.dPeptideMassHigh));
+      if (!AllocateIndexPrecursors())
          return false;
-      }
-      for (int x = 0; x < BIN(g_staticParams.options.dPeptideMassHigh); ++x)
-      {
-         if (g_pvInputFiles.size() == 0 || g_staticParams.options.iFragIndexSkipReadPrecursors)
-            g_bIndexPrecursors[x] = true;  // if RTS search, no input file to read precursors from so all precursors are valid
-         else
-            g_bIndexPrecursors[x] = false; // set all precursors as invalid; valid precursors will be determined in ReadPrecursors
-      }
    }
 
    if (g_staticParams.speclibInfo.strSpecLibFile.length() > 0)
    {
       // set this such that can access all SpecLib entries at specific precursor mass bin
       // by accessing g_vulSpecLibPrecursorIndex.at(massbin)
-      g_vulSpecLibPrecursorIndex.resize(BINPREC(g_staticParams.options.dPeptideMassHigh));
+      // +1: SetSpecLibPrecursorIndex() clamps its fill range to BINPREC(dPeptideMassHigh)
+      // inclusive (iMaxBin), so index iMaxBin itself must be valid -- without the +1 this
+      // sized only 0..iMaxBin-1, and .at(iMaxBin) threw std::out_of_range during LoadSpecLib()
+      // for any library entry whose tolerance window reached the configured mass ceiling
+      // (this runs for every entry regardless of MS level, so it could throw even in an
+      // MS1-only run). Matches the +1 convention used elsewhere, e.g.
+      // uiMaxFragmentArrayIndex = BIN(dFragIndexMaxMass) + 1 above.
+      g_vulSpecLibPrecursorIndex.resize(BINPREC(g_staticParams.options.dPeptideMassHigh) + 1);
    }
 
    if (g_staticParams.tolerances.dInputToleranceMinus > g_staticParams.tolerances.dInputTolerancePlus)
@@ -2091,6 +1883,12 @@ bool CometSearchManager::InitializeStaticParams()
       g_staticParams.options.dPeptideMassHigh : g_staticParams.options.dMS1MaxMass);
 
    g_staticParams.iArraySizeGlobal = (int)((dUseMaxMass + dCushion) / dUseBinSize);
+
+   // Ensure pool buffers are large enough for MS1 binning (BINPREC) as well.
+   // BINPREC uses dMS1BinSize which can produce larger indices than BIN.
+   int iArraySizeMS1 = BINPREC(g_staticParams.options.dMS1MaxMass) + 1;
+   if (iArraySizeMS1 > g_staticParams.iArraySizeGlobal)
+      g_staticParams.iArraySizeGlobal = iArraySizeMS1;
 
    staticParamsInitializationComplete = true;
 
@@ -2143,8 +1941,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2166,8 +1967,11 @@ void CometSearchManager::SetParam(const std::string &name, const string &strValu
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2189,8 +1993,11 @@ void CometSearchManager::SetParam(const std::string &name, const string &strValu
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2212,8 +2019,11 @@ void CometSearchManager::SetParam(const std::string &name, const string &strValu
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2235,8 +2045,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2258,8 +2071,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2281,8 +2097,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2304,8 +2123,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2327,8 +2149,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2350,8 +2175,11 @@ void CometSearchManager::SetParam(const string &name, const string &strValue, co
    pair<map<string, CometParam*>::iterator,bool> ret = _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
    if (false == ret.second)
    {
-      _mapStaticParams.erase(name);
-      _mapStaticParams.insert(std::pair<std::string, CometParam*>(name, pParam));
+      // insert() left the existing entry unchanged on failure -- ret.first points at it.
+      // Free the CometParam* being replaced before overwriting it, instead of erase()+
+      // insert(), which drops the map entry but leaks the heap object it pointed to.
+      delete ret.first->second;
+      ret.first->second = pParam;
    }
 }
 
@@ -2382,6 +2210,7 @@ bool CometSearchManager::IsValidCometVersion(const string &version)
 {
     // Major version number must match to current binary
     if (strstr(comet_version, version.c_str())
+          || strstr(version.c_str(), "2026.0")
           || strstr(version.c_str(), "2025.0")
           || strstr(version.c_str(), "2024.0"))
     {
@@ -2413,8 +2242,13 @@ bool CometSearchManager::CreateFragmentIndex()
    // Override the Create Index flag to force it to create
    g_staticParams.options.bCreateFragmentIndex = true;
 
-   // The DoSearch will create the index and exit
-   return DoSearch();
+   // Signal DoSearch() that we are building the index for an RTS caller, so
+   // it must NOT call _exit(0) after writing the .idx file -- the caller
+   // (InitializeSingleSpectrumSearch) still needs to load and use the index.
+   m_bRTSIndexBuild = true;
+   bool bRet = DoSearch();
+   m_bRTSIndexBuild = false;
+   return bRet;
 }
 
 bool CometSearchManager::CreatePeptideIndex()
@@ -2424,8 +2258,10 @@ bool CometSearchManager::CreatePeptideIndex()
    // Override the Create Index flag to force it to create
    g_staticParams.options.bCreatePeptideIndex = true;
 
-   // The DoSearch will create the index and exit
-   return DoSearch();
+   m_bRTSIndexBuild = true;
+   bool bRet = DoSearch();
+   m_bRTSIndexBuild = false;
+   return bRet;
 }
 
 bool CometSearchManager::DoSearch()
@@ -2434,23 +2270,11 @@ bool CometSearchManager::DoSearch()
 
    ThreadPool *tp = _tp;
 
-   auto tGlobalStartTime = chrono::steady_clock::now();
-
    if (!InitializeStaticParams())
       return false;
 
    if (!ValidateOutputFormat())
       return false;
-
-   if (g_bCometPlusMultiIdxMode
-      && g_vCometPlusDatabaseList.size() > 1
-      && g_staticParams.options.iOutputMzIdentMLFile)
-   {
-      string strErrorMsg = " Error - output_mzidentmlfile is not supported in multi-idx mode.\n";
-      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-      logerr(strErrorMsg);
-      return false;
-   }
 
    if (strlen(g_staticParams.databaseInfo.szDatabase) == 0 || !ValidateSequenceDatabaseFile())
       g_bPerformDatabaseSearch = false;
@@ -2473,90 +2297,110 @@ bool CometSearchManager::DoSearch()
 
    bool bSucceeded = true;
 
-   std::vector<std::string> vTempMgfFilesToCleanup;
-   std::map<std::string, std::string> mapMgfGzTempFiles;
-   struct TempMgfCleanupScope
-   {
-      explicit TempMgfCleanupScope(std::vector<std::string>& vFiles)
-         : _vFiles(vFiles)
-      {
-      }
-
-      ~TempMgfCleanupScope()
-      {
-         for (auto it = _vFiles.begin(); it != _vFiles.end(); ++it)
-            remove((*it).c_str());
-      }
-
-      std::vector<std::string>& _vFiles;
-   };
-   TempMgfCleanupScope tempMgfCleanupScope(vTempMgfFilesToCleanup);
-
-#ifdef PERF_DEBUG
-   // print set search parameters
-   std::map<std::string, CometParam*> mapParams = GetParamsMap();
-   for (std::map<std::string, CometParam*>::iterator it = mapParams.begin(); it != mapParams.end(); ++it)
-   {
-      if (it->first != "[COMET_ENZYME_INFO]")
-      {
-         printf("OK parameter name=\"%s\" value=\"%s\"\n", it->first.c_str(), it->second->GetStringValue().c_str());
-      }
-   }
-#endif
-
-   // add git hash to version string if present
    // repeated here from Comet main() as main() is skipped when search invoked via DLL
-   if (strlen(GITHUBSHA) > 0)
-   {
-      string sTmp = std::string(GITHUBSHA);
-      if (sTmp.size() > 7)
-         sTmp.resize(7);
-      g_sCometVersion = std::string(comet_version) + " (" + sTmp + ")";
-   }
-   else
-      g_sCometVersion = std::string(comet_version);
+   g_sCometVersion = BuildCometVersionString();
 
-   if (!g_staticParams.options.bOutputSqtStream) // && !g_staticParams.iIndexDb)
+   if (!g_staticParams.options.bOutputSqtStream)
    {
       strOut = "\n Comet version \"" + g_sCometVersion + "\"\n\n";
       logout(strOut);
       fflush(stdout);
    }
 
-   tp->fillPool(g_staticParams.options.iNumThreads < 0 ? 0 : g_staticParams.options.iNumThreads - 1);
-
-   if (g_staticParams.options.bCreatePeptideIndex)
+   try
    {
-      // WritePeptideIndex calls RunSearch just to query fasta and generate uniq peptide list
-      bSucceeded = CometPeptideIndex::WritePeptideIndex(tp);
-      return bSucceeded;
+      tp->fillPool(g_staticParams.options.iNumThreads);
+   }
+   catch (const std::exception& e)
+   {
+      string strErrorMsg = " Error - thread pool initialization failed: " + std::string(e.what()) + "\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
    }
 
-   if (g_staticParams.options.bCreateFragmentIndex || !g_staticParams.iIndexDb)
+   // -i and -j are now synonyms (docs/20260730_PI_reduction.md Phase 0): both flags build the
+   // same unified index format via CometPeptideIndex::WritePeptideIndex() further below, so
+   // there's no separate early-return path here any more -- a -j build now goes through the
+   // same protein-var-mod-filter-file/compound-mods-file setup a -i build always did.
+   //
+   // This used to be gated to bCreateFragmentIndex/FASTA_DB only, on the theory that a PI_DB/
+   // FI_DB search against an existing .idx got its ProteinModList:/bVarModProteinFilter
+   // setting from the index header instead. Phase 0.5 (docs/20260730_PI_reduction.md) removed
+   // ProteinModList: from the header entirely -- variable-mod settings are search-time-only
+   // now, the same as a non-indexed FASTA search -- but left this gate unwidened, which
+   // silently disabled protein_modslist_file filtering for every indexed search: iDbType is
+   // never FASTA_DB there and bCreateFragmentIndex is false once the .idx already exists, so
+   // ReadProteinVarModFilterFile() never ran and bVarModProteinFilter stayed at its default
+   // (false) regardless of what the search-time comet.params specified. ValidateSequenceDatabaseFile()
+   // above has already set iDbType by this point (PI_DB/FI_DB/FASTA_DB, whether the .idx
+   // exists yet or needs building), so this now runs unconditionally: the per-peptide
+   // siVarModProteinFilter bitmask each raw peptide carries was computed once at build time
+   // from whatever protein_modslist_file was active then and is unaffected by this change
+   // (see g_vRawPeptides in core/Types.h) -- a build/search protein_modslist_file mismatch is
+   // the same category of caveat as MassRange:/LengthRange:/mod-mass mismatches already are
+   // for this format, not something this fix introduces.
+
+   // If specified, read in the protein variable mod filter file content.
+   if (g_staticParams.variableModParameters.sProteinLModsListFile.length() > 0)
    {
-      // If specified, read in the protein variable mod filter file content.
-      // Do this here only for classic search or if creating the plain peptide index.
-      if (g_staticParams.variableModParameters.sProteinLModsListFile.length() > 0)
+      bool bVarModUsed = false;
+
+      // Do a quick check to confirm there's a variable mod specified,
+      // otherwise there's no point in parsing the file.
+      for (int iMod = 0; iMod < VMODS; ++iMod)
       {
-         bool bVarModUsed = false;
-
-         // Do a quick check to confirm there's a variable mod specified,
-         // otherwise there's no point in parsing the file.
-         for (int iMod = 0; iMod < VMODS; ++iMod)
+         if (g_staticParams.variableModParameters.varModList[iMod].dVarModMass != 0.0)
          {
-            if (g_staticParams.variableModParameters.varModList[iMod].dVarModMass != 0.0)
-            {
-               bVarModUsed = true;
-               break;
-            }
+            bVarModUsed = true;
+            break;
          }
+      }
 
-         if (bVarModUsed)
+      if (bVarModUsed)
+      {
+         bSucceeded = ReadProteinVarModFilterFile();
+         if (!bSucceeded)
+            return bSucceeded;
+      }
+   }
+
+   // Load compound mods mass file if specified (B4 fix: only if parameter is explicitly set)
+   if (g_staticParams.variableModParameters.sCompoundModsFile.length() > 0)
+   {
+      FILE *fpCM;
+      if ((fpCM = fopen(g_staticParams.variableModParameters.sCompoundModsFile.c_str(), "r")) != NULL)
+      {
+         char szBuf[512];
+         double dTmp;
+
+         printf(" Parsing compoundmods file: %s\n", g_staticParams.variableModParameters.sCompoundModsFile.c_str());
+
+         while (fgets(szBuf, sizeof(szBuf), fpCM))
          {
-            bSucceeded = ReadProteinVarModFilterFile();
-            if (!bSucceeded)
-               return bSucceeded;
+            if (sscanf(szBuf, "%lf", &dTmp) == 1)
+               g_staticParams.variableModParameters.vdCompoundMasses.push_back(dTmp);
          }
+         fclose(fpCM);
+
+         sort(g_staticParams.variableModParameters.vdCompoundMasses.begin(),
+              g_staticParams.variableModParameters.vdCompoundMasses.end());
+         g_staticParams.variableModParameters.vdCompoundMasses.erase(
+            unique(g_staticParams.variableModParameters.vdCompoundMasses.begin(),
+                   g_staticParams.variableModParameters.vdCompoundMasses.end()),
+            g_staticParams.variableModParameters.vdCompoundMasses.end());
+
+         g_staticParams.variableModParameters.uiNumCompoundMasses = (unsigned int)g_staticParams.variableModParameters.vdCompoundMasses.size();
+
+         if (g_staticParams.variableModParameters.uiNumCompoundMasses > 0)
+            g_staticParams.variableModParameters.bVarModSearch = true;  // B6: drives WithVariableMods path; see docs for trade-off
+      }
+      else
+      {
+         string strErrorMsg = " Error - could not open compoundmods_file \"" + g_staticParams.variableModParameters.sCompoundModsFile + "\"\n";
+         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+         logerr(strErrorMsg);
+         return false;
       }
    }
 
@@ -2565,1210 +2409,394 @@ bool CometSearchManager::DoSearch()
    g_massRange.dMinMass = g_staticParams.options.dPeptideMassLow;
    g_massRange.dMaxMass = g_staticParams.options.dPeptideMassHigh;
 
-   if (g_bPerformDatabaseSearch && g_staticParams.options.bCreateFragmentIndex) //index
+   if (g_bPerformDatabaseSearch
+      && (g_staticParams.options.bCreateFragmentIndex || g_staticParams.options.bCreatePeptideIndex)) //index
    {
-       // write out .idx file containing unmodified peptides and protein refs;
-       // this calls RunSearch just to query fasta and generate uniq peptide list
-       bSucceeded = CometFragmentIndex::WriteFIPlainPeptideIndex(tp);
+       // write out the unified .idx file (docs/20260730_PI_reduction.md Phase 0; -i and -j
+       // are now synonyms, both handled by this one builder); this calls RunSearch just to
+       // query fasta and generate uniq peptide list
+       bSucceeded = CometPeptideIndex::WritePeptideIndex(tp);
        if (!bSucceeded)
           return bSucceeded;
 
        CometSearch::DeallocateMemory(g_staticParams.options.iNumThreads);
 
-       if (g_pvInputFiles.size() == 0)
-          return bSucceeded;
+       if (g_pvInputFiles.size() == 0 && !m_bRTSIndexBuild)
+       {
+          // Standalone index-only run: the .idx file is written and fclose()
+          // has already been called.  Skip all C++ static-duration destructors
+          // -- the OS reclaims every page instantly.  g_pvDBIndex's pcVarModSites
+          // is now an inline VarModSites (core/Types.h, no per-entry heap
+          // allocation), so this mainly just avoids the O(n) vector<DBIndex>
+          // teardown itself at ~80-90M entries rather than per-entry free() calls.
+          fflush(stdout);
+          fflush(stderr);
+          _exit(0);
+       }
+
+       if (m_bRTSIndexBuild)
+          return bSucceeded;  // index written; caller (InitializeSingleSpectrumSearch) will load it
    }
 
-   bool bBlankSearchFile = false;
-
-   if (g_bPerformDatabaseSearch && g_staticParams.iIndexDb == 1)
-   {
-      if (!g_staticParams.options.iFragIndexSkipReadPrecursors)
-      {
-         // read precursors before creating fragment index
-         auto tTime1 = chrono::steady_clock::now();
-         if (!g_staticParams.options.bOutputSqtStream)
-         {
-            cout << " - read precursors ... ";
-            fflush(stdout);
-         }
-
-         for (int i = 0; i < (int)g_pvInputFiles.size(); ++i)
-         {
-            bSucceeded = UpdateInputFile(g_pvInputFiles.at(i));
-            if (!bSucceeded)
-               break;
-
-            // For file access using MSToolkit.
-            MSReader mstReader;
-
-            // We want to read only MS2/MS3 scans.
-            SetMSLevelFilter(mstReader);
-
-            CometPreprocess::Reset();
-
-            std::string sSpectrumReadPath;
-            std::string sTempErrorMsg;
-            bSucceeded = GetSpectrumReadPath(g_staticParams.inputFile.szFileName,
-                                             g_staticParams.inputFile.szBaseName,
-                                             mapMgfGzTempFiles,
-                                             vTempMgfFilesToCleanup,
-                                             sSpectrumReadPath,
-                                             sTempErrorMsg);
-            if (!bSucceeded)
-            {
-               g_cometStatus.SetStatus(CometResult_Failed, sTempErrorMsg);
-               logerr(sTempErrorMsg);
-               break;
-            }
-
-            char szOriginalSpectrumPath[SIZE_FILE];
-            bool bOverrideReadPath = false;
-            if (sSpectrumReadPath != g_staticParams.inputFile.szFileName)
-            {
-               if (sSpectrumReadPath.size() >= SIZE_FILE)
-               {
-                  string strErrorMsg = " Error - temporary spectrum path exceeds internal path size limit.\n";
-                  g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                  logerr(strErrorMsg);
-                  bSucceeded = false;
-                  break;
-               }
-
-               strcpy(szOriginalSpectrumPath, g_staticParams.inputFile.szFileName);
-               strcpy(g_staticParams.inputFile.szFileName, sSpectrumReadPath.c_str());
-               bOverrideReadPath = true;
-            }
-
-            bSucceeded = CometPreprocess::ReadPrecursors(mstReader);
-
-            if (bOverrideReadPath)
-               strcpy(g_staticParams.inputFile.szFileName, szOriginalSpectrumPath);
-         }
-
-         if (!g_staticParams.options.bOutputSqtStream)
-            cout << CometMassSpecUtils::ElapsedTime(tTime1) << endl;
-      }
-      else
-      {
-         cout << " - read precursors ... skipping" << endl;
-         fflush(stdout);
-      }
-   }
+   // AScore initialization happens inside Pipeline::run(), after the strategy has
+   // loaded its database/index -- see the comment there for why the ordering matters.
 
    if (g_bPerformSpecLibSearch)
-   {
       CometSpecLib::LoadSpecLib(g_staticParams.speclibInfo.strSpecLibFile);
-   }
 
-   bool bPerformAScoreInitialization = true;
-
-   for (int i = 0; i < (int)g_pvInputFiles.size(); ++i)
-   {
-      bSucceeded = UpdateInputFile(g_pvInputFiles.at(i));
-      if (!bSucceeded)
-         break;
-
-      std::string sSpectrumReadPath;
-      std::string sTempErrorMsg;
-      bSucceeded = GetSpectrumReadPath(g_staticParams.inputFile.szFileName,
-                                       g_staticParams.inputFile.szBaseName,
-                                       mapMgfGzTempFiles,
-                                       vTempMgfFilesToCleanup,
-                                       sSpectrumReadPath,
-                                       sTempErrorMsg);
-      if (!bSucceeded)
-      {
-         g_cometStatus.SetStatus(CometResult_Failed, sTempErrorMsg);
-         logerr(sTempErrorMsg);
-         break;
-      }
-
-      time_t tStartTime;
-      time(&tStartTime);
-      strftime(g_staticParams.szDate, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tStartTime));
-
-      if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-      {
-         strOut = " Search start:  " + string(g_staticParams.szDate) + "\n";
-         strOut += " - Input file: " + string(g_staticParams.inputFile.szFileName) + "\n";
-         logout(strOut);
-         fflush(stdout);
-      }
-
-      int iFirstScan = g_staticParams.inputFile.iFirstScan;             // First scan to search specified by user.
-      int iLastScan = g_staticParams.inputFile.iLastScan;               // Last scan to search specified by user.
-      int iPercentStart = 0;                                            // percentage within input file for start scan of batch
-      int iPercentEnd = 0;                                              // percentage within input file for end scan of batch
-      int iAnalysisType = g_staticParams.inputFile.iAnalysisType;       // 1=dta (retired),
-                                                                        // 2=specific scan,
-                                                                        // 3=specific scan + charge,
-                                                                        // 4=scan range,
-                                                                        // 5=entire file
-
-      // For SQT & pepXML output file, check if they can be written to before doing anything else.
-      FILE *fpout_sqt=NULL;
-      FILE *fpoutd_sqt=NULL;
-      FILE *fpout_pepxml=NULL;
-      FILE *fpoutd_pepxml=NULL;
-      FILE *fpout_mzidentml=NULL;
-      FILE *fpoutd_mzidentml=NULL;
-      FILE *fpout_mzidentmltmp=NULL;
-      FILE *fpoutd_mzidentmltmp=NULL;
-      FILE *fpout_percolator=NULL;
-      FILE *fpout_txt=NULL;
-      FILE *fpoutd_txt=NULL;
-
-      std::string sOutputSQT;
-      std::string sOutputDecoySQT;
-      std::string sOutputPepXML;
-      std::string sOutputDecoyPepXML;
-      std::string sOutputMzIdentML;
-      std::string sOutputDecoyMzIdentML;
-      std::string sOutputMzIdentMLtmp;         // temporary file used to hold mzIdentML output before finalizing
-      std::string sOutputDecoyMzIdentMLtmp;    // temporary file used to hold decoy mzIdentML output before finalizing
-      std::string sOutputPercolator;
-      std::string sOutputTxt;
-      std::string sOutputDecoyTxt;
-
-      if (g_staticParams.options.bOutputSqtFile)
-      {
-         if (iAnalysisType == AnalysisType_EntireFile)
-         {
-            sOutputSQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".sqt";
-
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-            {
-               sOutputSQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".target.sqt";
-            }
-#endif
-         }
-         else
-         {
-            sOutputSQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".sqt";
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputSQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".target.sqt";
-#endif
-         }
-
-         if ((fpout_sqt = fopen(sOutputSQT.c_str(), "w")) == NULL)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputSQT + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         CometWriteSqt::PrintSqtHeader(fpout_sqt, *this);
-
-         if (bSucceeded && (g_staticParams.options.iDecoySearch == 2))
-         {
-            if (iAnalysisType == AnalysisType_EntireFile)
-               sOutputDecoySQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".decoy.sqt";
-            else
-               sOutputDecoySQT = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".decoy.sqt";
-
-            if ((fpoutd_sqt = fopen(sOutputDecoySQT.c_str(), "w")) == NULL)
-            {
-               string strErrorMsg = " Error - cannot write to decoy file \"" + sOutputDecoySQT + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-
-            CometWriteSqt::PrintSqtHeader(fpoutd_sqt, *this);
-         }
-      }
-
-      if (bSucceeded && g_staticParams.options.bOutputTxtFile)
-      {
-         if (iAnalysisType == AnalysisType_EntireFile)
-         {
-            sOutputTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + "." + g_staticParams.szTxtFileExt;
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".target." + g_staticParams.szTxtFileExt;
-#endif
-         }
-         else
-         {
-            sOutputTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + "." + g_staticParams.szTxtFileExt;
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".target." + g_staticParams.szTxtFileExt;
-#endif
-         }
-
-         if ((fpout_txt = fopen(sOutputTxt.c_str(), "w")) == NULL)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputTxt + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         CometWriteTxt::PrintTxtHeader(fpout_txt);
-         fflush(fpout_txt);
-
-         if (bSucceeded && (g_staticParams.options.iDecoySearch == 2))
-         {
-            if (iAnalysisType == AnalysisType_EntireFile)
-               sOutputDecoyTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".decoy." + g_staticParams.szTxtFileExt;
-            else
-               sOutputDecoyTxt = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".decoy." + g_staticParams.szTxtFileExt;
-
-            fpoutd_txt = fopen(sOutputDecoyTxt.c_str(), "w");
-            if (!fpoutd_txt)
-            {
-               string strErrorMsg = " Error - cannot write to decoy file \"" + sOutputDecoyTxt + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-
-            CometWriteTxt::PrintTxtHeader(fpoutd_txt);
-         }
-      }
-
-      if (bSucceeded && g_staticParams.options.bOutputPepXMLFile)
-      {
-         if (iAnalysisType == AnalysisType_EntireFile)
-         {
-            sOutputPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".pep.xml";
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".target.pep.xml";
-#endif
-         }
-         else
-         {
-            sOutputPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".pep.xml";
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".target.pep.xml";
-#endif
-         }
-
-         fpout_pepxml = fopen(sOutputPepXML.c_str(), "w");
-         if (!fpout_pepxml)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputPepXML + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         if (bSucceeded)
-            bSucceeded = CometWritePepXML::WritePepXMLHeader(fpout_pepxml, *this);
-
-         if (bSucceeded && (g_staticParams.options.iDecoySearch == 2))
-         {
-            if (iAnalysisType == AnalysisType_EntireFile)
-               sOutputDecoyPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".decoy.pep.xml";
-            else
-               sOutputDecoyPepXML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".decoy.pep.xml";
-
-            fpoutd_pepxml = fopen(sOutputDecoyPepXML.c_str(), "w");
-            if (!fpoutd_pepxml)
-            {
-               string strErrorMsg = " Error - cannot write to decoy file \"" + sOutputDecoyPepXML + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-
-            if (bSucceeded)
-               bSucceeded = CometWritePepXML::WritePepXMLHeader(fpoutd_pepxml, *this);
-         }
-      }
-
-      if (bSucceeded && g_staticParams.options.iOutputMzIdentMLFile)
-      {
-         if (iAnalysisType == AnalysisType_EntireFile)
-         {
-            sOutputMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".mzid";
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".target.mzid";
-#endif
-         }
-         else
-         {
-            sOutputMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".mzid";
-#ifdef CRUX
-            if (g_staticParams.options.iDecoySearch == 2)
-               sOutputMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".target.mzid";
-#endif
-         }
-
-         fpout_mzidentml = fopen(sOutputMzIdentML.c_str(), "w");
-         if (!fpout_mzidentml)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputMzIdentML + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         sOutputMzIdentMLtmp = sOutputMzIdentML + ".XXXXXX";
-#ifdef _WIN32
-         errno_t err = _mktemp_s(&sOutputMzIdentMLtmp[0], sOutputMzIdentMLtmp.size() + 1);
-         if (err != 0)
-         {
-            string strErrorMsg = " Error - cannot create temporary file \"" + sOutputMzIdentMLtmp + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-#else
-         int iRet = mkstemp(&sOutputMzIdentMLtmp[0]);
-         if (iRet == -1)
-         {
-            string strErrorMsg = " Error - cannot create temporary file \"" + sOutputMzIdentMLtmp + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-#endif
-
-         fpout_mzidentmltmp = fopen(sOutputMzIdentMLtmp.c_str(), "w");
-         if (!fpout_mzidentmltmp)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputMzIdentMLtmp + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         if (bSucceeded && (g_staticParams.options.iDecoySearch == 2))
-         {
-            if (iAnalysisType == AnalysisType_EntireFile)
-               sOutputDecoyMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".decoy.mzid";
-            else
-               sOutputDecoyMzIdentML = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-               "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".decoy.mzid";
-
-            fpoutd_mzidentml = fopen(sOutputDecoyMzIdentML.c_str(), "w");
-            if (!fpoutd_mzidentml)
-            {
-               string strErrorMsg = " Error - cannot write to decoy file \"" + sOutputDecoyMzIdentML + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-
-            sOutputDecoyMzIdentMLtmp = sOutputDecoyMzIdentML + ".XXXXXX";
-#ifdef _WIN32
-            errno_t err = _mktemp_s(&sOutputDecoyMzIdentMLtmp[0], sOutputDecoyMzIdentMLtmp.size() + 1);
-            if (err != 0)
-            {
-               string strErrorMsg = " Error - cannot create temporary file \"" + sOutputDecoyMzIdentMLtmp + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-#else
-            int iRet = mkstemp(&sOutputDecoyMzIdentMLtmp[0]);
-            if (iRet == -1)
-            {
-               string strErrorMsg = " Error - cannot create temporary file \"" + sOutputDecoyMzIdentMLtmp + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-#endif
-            fpoutd_mzidentmltmp = fopen(sOutputDecoyMzIdentMLtmp.c_str(), "w");
-            if (!fpoutd_mzidentmltmp)
-            {
-               string strErrorMsg = " Error - cannot write to decoy file \"" + sOutputDecoyMzIdentMLtmp + "\".\n";
-               g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-               logerr(strErrorMsg);
-               bSucceeded = false;
-            }
-         }
-      }
-
-      if (bSucceeded && g_staticParams.options.bOutputPercolatorFile)
-      {
-         if (iAnalysisType == AnalysisType_EntireFile)
-            sOutputPercolator = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix + ".pin";
-         else
-            sOutputPercolator = std::string(g_staticParams.inputFile.szBaseName) + g_staticParams.szOutputSuffix +
-            "." + std::to_string(iFirstScan) + "-" + std::to_string(iLastScan) + ".pin";
-
-         fpout_percolator = fopen(sOutputPercolator.c_str(), "w");
-         if (!fpout_percolator)
-         {
-            string strErrorMsg = " Error - cannot write to file \"" + sOutputPercolator + "\".\n";
-            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-            logerr(strErrorMsg);
-            bSucceeded = false;
-         }
-
-         if (bSucceeded)
-            CometWritePercolator::WritePercolatorHeader(fpout_percolator);
-      }
-
-      int iTotalSpectraSearched = 0;
-      if (bSucceeded)
-      {
-         //MH: Allocate memory shared by threads during spectral processing.
-         bSucceeded = CometPreprocess::AllocateMemory(g_staticParams.options.iNumThreads);
-         if (!bSucceeded)
-            break;
-
-         // Allocate memory shared by threads during search
-         bSucceeded = CometSearch::AllocateMemory(g_staticParams.options.iNumThreads);
-         if (!bSucceeded)
-            break;
-
-         // For file access using MSToolkit.
-         MSReader mstReader;
-
-         // We want to read only MS2/MS3 scans.
-         SetMSLevelFilter(mstReader);
-
-         // We need to reset some of the static variables in-between input files
-         CometPreprocess::Reset();
-
-         FILE* fpfasta = NULL;  // pointer to FASTA file; if .idx search, FASTA is used to retrieve sequences (mzid output)
-         FILE* fpidx = NULL;    // pointer to .idx file if used
-
-         if (g_bPerformDatabaseSearch)
-         {
-            string sTmpDB = g_staticParams.databaseInfo.szDatabase;
-
-            if (g_staticParams.iIndexDb > 0)
-            {
-               if (!g_bCometPlusMultiIdxMode)
-               {
-                  // .idx db so first open .idx file
-                  if ((fpidx = fopen(sTmpDB.c_str(), "r")) == NULL)
-                  {
-                     string strErrorMsg = " Error (1a) - cannot read .idx file \"" + sTmpDB + "\".\n";
-                     g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                     logerr(strErrorMsg);
-                     return false;
-                  }
-
-                  // .idx db so next check if FASTA is present (not required)
-                  sTmpDB = sTmpDB.erase(sTmpDB.size() - 4); // need plain fasta if indexdb input
-                  if ((fpfasta = fopen(sTmpDB.c_str(), "r")) == NULL)
-                  {
-                     g_bIdxNoFasta = true;
-                     fpfasta = NULL;
-                  }
-               }
-               else
-               {
-                  fpidx = NULL;   // each idx file is opened on-demand by multi-idx readers
-                  fpfasta = NULL; // mzid output is blocked for multi-idx mode
-               }
-            }
-            else
-            {
-               // FASTA search only
-               fpidx = NULL;
-
-               if ((fpfasta = fopen(sTmpDB.c_str(), "r")) == NULL)
-               {
-                  string strErrorMsg = " Error (1b) - cannot read sequence database file \"" + sTmpDB + "\".\n";
-                  g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                  logerr(strErrorMsg);
-                  return false;
-               }
-            }
-         }
-
-         if (g_staticParams.options.iSpectrumBatchSize == 0 && !g_staticParams.iIndexDb)
-         {
-            logout("   - Reading all spectra into memory; set \"spectrum_batch_size\" if search terminates here.\n");
-            fflush(stdout);
-         }
-
-         CometFragmentIndex sqSearch;
-
-         if (g_bPerformDatabaseSearch && g_staticParams.iIndexDb == 1)
-         {
-            if (!g_bPlainPeptideIndexRead)
-            {
-               auto tStartTime = chrono::steady_clock::now();
-               if (!g_staticParams.options.bOutputSqtStream)
-               {
-                  cout <<  " - read .idx ... ";
-                  fflush(stdout);
-               }
-
-               sqSearch.ReadPlainPeptideIndex();
-
-               if (!g_staticParams.options.bOutputSqtStream)
-               {
-                  cout << CometMassSpecUtils::ElapsedTime(tStartTime) << endl;
-               }
-
-               sqSearch.CreateFragmentIndex(tp);
-            }
-         }
-
-         if (g_staticParams.options.iPrintAScoreProScore && bPerformAScoreInitialization)
-         {
-            SetAScoreOptions(g_AScoreOptions);
-//          PrintAScoreOptions(g_AScoreOptions);
-
-            // Create the AScoreDllInterface using the factory function
-            g_AScoreInterface = CreateAScoreDllInterface();
-            if (!g_AScoreInterface)
-            {
-               std::cerr << "Failed to create AScore interface." << std::endl;
-               exit(1);
-            }
-
-            bPerformAScoreInitialization = false;
-         }
-
-         auto tBeginTime = chrono::steady_clock::now();
-         if (g_staticParams.iIndexDb)
-         {
-            printf(" - searching \"%s\" ... ", g_staticParams.inputFile.szBaseName);
-            fflush(stdout);
-         }
-
-         FILE* fpdb = NULL;
-         if (g_bPerformDatabaseSearch)
-         {
-            if (g_staticParams.iIndexDb > 0)
-               fpdb = fpidx;
-            else
-               fpdb = fpfasta;
-         }
-
-         int iBatchNum = 0;
-         while (!CometPreprocess::DoneProcessingAllSpectra()) // Loop through iMaxSpectraPerSearch
-         {
-            iBatchNum++;
-#ifdef PERF_DEBUG
-            time_t tTotalSearchStartTime;
-            time_t tTotalSearchEndTime;
-            time_t tLoadAndPreprocessSpectraStartTime;
-            time_t tLoadAndPreprocessSpectraEndTime;
-            time_t tRunSearchStartTime;
-            time_t tRunSearchEndTime;
-            time_t tPostAnalysisStartTime;
-            time_t tPostAnalysisEndTime;
-
-            char szTimeBuffer[32];
-            szTimeBuffer[0] = '\0';
-#endif
-            // Load and preprocess all the spectra.
-            if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-            {
-               logout("   - Load spectra:");
-
-#ifdef PERF_DEBUG
-               time(&tLoadAndPreprocessSpectraStartTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tLoadAndPreprocessSpectraStartTime));
-               strOut = "\n >> Start LoadAndPreprocessSpectra:  " + string(szTimeBuffer) + "\n";
-               logout(strOut);
-#endif
-
-               fflush(stdout);
-            }
-
-            g_cometStatus.SetStatusMsg(string("Loading and processing input spectra"));
-
-            // IMPORTANT: From this point onwards, because we've loaded some
-            // spectra, we MUST "goto cleanup_results" before exiting the loop,
-            // or we will create a memory leak!
-
-            char szOriginalSpectrumPath[SIZE_FILE];
-            bool bOverrideReadPath = false;
-            if (sSpectrumReadPath != g_staticParams.inputFile.szFileName)
-            {
-               if (sSpectrumReadPath.size() >= SIZE_FILE)
-               {
-                  string strErrorMsg = " Error - temporary spectrum path exceeds internal path size limit.\n";
-                  g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                  logerr(strErrorMsg);
-                  bSucceeded = false;
-                  goto cleanup_results;
-               }
-
-               strcpy(szOriginalSpectrumPath, g_staticParams.inputFile.szFileName);
-               strcpy(g_staticParams.inputFile.szFileName, sSpectrumReadPath.c_str());
-               bOverrideReadPath = true;
-            }
-
-            bSucceeded = CometPreprocess::LoadAndPreprocessSpectra(mstReader, iFirstScan, iLastScan, iAnalysisType, tp);
-
-            if (bOverrideReadPath)
-               strcpy(g_staticParams.inputFile.szFileName, szOriginalSpectrumPath);
-
-            if (!bSucceeded)
-               goto cleanup_results;
-
-            iPercentStart = iPercentEnd;
-            iPercentEnd = mstReader.getPercent();
-
-#ifdef PERF_DEBUG
-            if (!g_staticParams.options.bOutputSqtStream)
-            {
-               time(&tLoadAndPreprocessSpectraEndTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tLoadAndPreprocessSpectraEndTime));
-               strOut = "\n >> End LoadAndPreprocessSpectra:  " + string(szTimeBuffer) + string("\n");
-               logout(strOut);
-               int iElapsedTime = (int)difftime(tLoadAndPreprocessSpectraEndTime, tLoadAndPreprocessSpectraStartTime);
-               strOut = "\n >> Time spent in LoadAndPreprocessSpectra:  " + iElapsedTime + string(" seconds\n");
-               logout(strOut);
-               fflush(stdout);
-            }
-#endif
-
-            if (g_pvQuery.empty())
-               continue;    //FIX make sure continue instead of break makes sense
-            else            // possible no spectrum in batch passes filters; do not want to break in that case;
-               iTotalSpectraSearched += (int)g_pvQuery.size();
-
-            bSucceeded = AllocateResultsMem();
-
-            if (!bSucceeded)
-               goto cleanup_results;
-
-            { // need strStatusMsg in it's own scope due to goto statement above
-               string strStatusMsg = " " + std::to_string(g_pvQuery.size()) + string("\n");
-               if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-               {
-                  logout(strStatusMsg);
-               }
-               g_cometStatus.SetStatusMsg(strStatusMsg);
-            }
-
-            if (g_staticParams.options.bMango)
-            {
-               int iCurrentScanNumber = 0;       // used to track multiple Mango precursors from same scan number
-               int iMangoIndex=0;
-
-               // sort back to original spectrum order in MS2 scan in order to associate pairs
-               // based on sequential order of precursors for each scan
-               std::sort(g_pvQuery.begin(), g_pvQuery.end(), compareByMangoIndex);
-
-               for (std::vector<Query*>::iterator it = g_pvQuery.begin(); it != g_pvQuery.end(); ++it)
-               {
-                  if ((*it)->_spectrumInfoInternal.iScanNumber != iCurrentScanNumber)
-                  {
-                     iCurrentScanNumber = (*it)->_spectrumInfoInternal.iScanNumber;
-                     iMangoIndex = 0;
-                  }
-                  else
-                     iMangoIndex++;
-
-                  sprintf((*it)->_spectrumInfoInternal.szMango, "%03d_%c", (int)iMangoIndex/2, (iMangoIndex % 2)?'B':'A');
-               }
-            }
-
-            // Sort g_pvQuery vector by dExpPepMass.
-            std::sort(g_pvQuery.begin(), g_pvQuery.end(), compareByPeptideMass);
-
-            g_massRange.dMinMass = g_pvQuery.at(0)->_pepMassInfo.dPeptideMassToleranceMinus;
-            g_massRange.dMaxMass = g_pvQuery.at(g_pvQuery.size()-1)->_pepMassInfo.dPeptideMassTolerancePlus;
-
-            if (g_massRange.dMaxMass - g_massRange.dMinMass > g_massRange.dMinMass)
-               g_massRange.bNarrowMassRange = true;
-            else
-               g_massRange.bNarrowMassRange = false;
-
-#ifdef PERF_DEBUG
-            if (!g_staticParams.options.bOutputSqtStream)
-            {
-               time(&tRunSearchStartTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tRunSearchStartTime));
-               strOut = "\n >> Start RunSearch:  " + string(szTimeBuffer) + string("\n");
-               logout(strOut);
-               fflush(stdout);
-            }
-#endif
-
-            bSucceeded = !g_cometStatus.IsError() && !g_cometStatus.IsCancel();
-            if (!bSucceeded)
-               goto cleanup_results;
-
-            g_cometStatus.SetStatusMsg(string("Running search..."));
-
-            // Now that spectra are loaded to memory and sorted, do search.
-            if (g_bPerformDatabaseSearch)
-               bSucceeded = CometSearch::RunSearch(iPercentStart, iPercentEnd, tp);
-            if (g_bPerformSpecLibSearch)
-               bSucceeded = CometSearch::RunSpecLibSearch(iPercentStart, iPercentEnd, tp);
-
-            if (!bSucceeded)
-               goto cleanup_results;
-
-#ifdef PERF_DEBUG
-            if (!g_staticParams.options.bOutputSqtStream)
-            {
-               time(&tRunSearchEndTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tRunSearchEndTime));
-               strOut = "\n >> End RunSearch:  " + string(szTimeBuffer) + string("\n");
-               logout(strOut);
-
-               int iElapsedTime=(int)difftime(tRunSearchEndTime, tRunSearchStartTime);
-               strOut = "\n >> Time spent in RunSearch:  " + std::to_string(iElapsedTime) + string("seconds \n");
-               logout(strOut);
-
-               time(&tPostAnalysisStartTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tPostAnalysisStartTime));
-               strOut = "\n >> Start PostAnalysis:  " + string(szTimeBuffer) + string("\n");
-               logout(strOut);
-
-               fflush(stdout);
-            }
-#endif
-
-            bSucceeded = !g_cometStatus.IsError() && !g_cometStatus.IsCancel();
-            if (!bSucceeded)
-               goto cleanup_results;
-
-            if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-            {
-               logout("     - Post analysis:");
-               fflush(stdout);
-            }
-
-            if (g_bPerformDatabaseSearch)
-            {
-               g_cometStatus.SetStatusMsg(string("Performing post-search analysis ..."));
-
-               // Sort each entry by xcorr, calculate E-values, etc.
-               bSucceeded = CometPostAnalysis::PostAnalysis(tp);
-            }
-
-            if (!bSucceeded)
-               goto cleanup_results;
-
-#ifdef PERF_DEBUG
-            if (g_bPerformDatabaseSearch && !g_staticParams.options.bOutputSqtStream)
-            {
-               time(&tPostAnalysisEndTime);
-               strftime(szTimeBuffer, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tPostAnalysisEndTime));
-               strOut = "\n >> End PostAnalysis:  " + string(szTimeBuffer) + string("\n");
-               logout(strOut);
-
-               int iElapsedTime=(int)difftime(tPostAnalysisEndTime, tPostAnalysisStartTime);
-               strOut = "\n >> Time spent in PostAnalysis:  " + std::to_string(iElapsedTime) + string("seconds \n");
-               logout(strOut);
-               fflush(stdout);
-            }
-#endif
-            // Sort g_pvQuery vector by scan.
-            std::sort(g_pvQuery.begin(), g_pvQuery.end(), compareByScanNumber);
-
-            if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-            {
-               logout("  done\n");
-               fflush(stdout);
-            }
-
-            if (g_staticParams.options.bOutputPepXMLFile)
-               CometWritePepXML::WritePepXML(fpout_pepxml, fpoutd_pepxml, fpdb, iTotalSpectraSearched - (int)g_pvQuery.size());
-
-            // For mzid output, dump psms as tab-delimited text first then collate results to
-            // mzid file at very end due to requirements of this format.
-            if (g_staticParams.options.iOutputMzIdentMLFile)
-               CometWriteMzIdentML::WriteMzIdentMLTmp(fpout_mzidentmltmp, fpoutd_mzidentmltmp, fpdb, iBatchNum);
-
-            if (g_staticParams.options.bOutputPercolatorFile)
-            {
-               bSucceeded = CometWritePercolator::WritePercolator(fpout_percolator, fpdb);
-               if (!bSucceeded)
-                  goto cleanup_results;
-            }
-
-            if (g_staticParams.options.bOutputTxtFile)
-            {
-               CometWriteTxt::WriteTxt(fpout_txt, fpoutd_txt, fpdb);
-            }
-
-            // Write SQT last as I destroy the g_staticParams.szMod string during that process
-            if (g_staticParams.options.bOutputSqtStream || g_staticParams.options.bOutputSqtFile)
-               CometWriteSqt::WriteSqt(fpout_sqt, fpoutd_sqt, fpdb);
-
-cleanup_results:
-
-            // Deleting each Query object in the vector calls its destructor, which
-            // frees the spectral memory (see definition for Query in CometData.h).
-            for (auto it = g_pvQuery.begin(); it != g_pvQuery.end(); ++it)
-               delete (*it);
-
-            g_pvQuery.clear();
-
-            if (!bSucceeded)
-               break;
-         }
-
-         if (g_bPerformDatabaseSearch && g_staticParams.iIndexDb)
-         {
-            const auto duration = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - tBeginTime);
-            double dTimePerSpectra = (double)duration.count() / (double)iTotalSpectraSearched;
-            cout << CometMassSpecUtils::ElapsedTime(tBeginTime) << " (" << std::fixed << std::setprecision(2) << dTimePerSpectra << " ms per spectrum)" << endl;
-         }
-
-         if (bSucceeded)
-         {
-            if (iTotalSpectraSearched == 0)
-               logout(" Warning - no spectra searched.\n");
-
-            if (NULL != fpout_pepxml)
-               CometWritePepXML::WritePepXMLEndTags(fpout_pepxml);
-
-            if (NULL != fpoutd_pepxml)
-               CometWritePepXML::WritePepXMLEndTags(fpoutd_pepxml);
-
-            if (NULL != fpout_mzidentml)
-            {
-               fclose(fpout_mzidentmltmp); // close for writing and re-open for reading
-
-               if ((fpout_mzidentmltmp = fopen(sOutputMzIdentMLtmp.c_str(), "r")) == NULL)
-               {
-                  string strErrorMsg = " Error - cannot read temporary file \"" + sOutputMzIdentMLtmp + "\".\n";
-                  g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                  logerr(strErrorMsg);
-                  bSucceeded = false;
-               }
-
-               // now read tmp file and write mzIdentML
-               CometWriteMzIdentML::WriteMzIdentML(fpout_mzidentml, fpdb, sOutputMzIdentMLtmp.c_str(), *this);
-
-               fclose(fpout_mzidentmltmp);
-               remove(sOutputMzIdentMLtmp.c_str());
-            }
-
-            if (NULL != fpoutd_mzidentml)
-            {
-               fclose(fpoutd_mzidentmltmp); // close for writing and re-open for reading
-
-               if ((fpoutd_mzidentmltmp = fopen(sOutputDecoyMzIdentMLtmp.c_str(), "r")) == NULL)
-               {
-                  string strErrorMsg = " Error - cannot read temporary file \"" + sOutputDecoyMzIdentMLtmp + "\".\n";
-                  g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-                  logerr(strErrorMsg);
-                  bSucceeded = false;
-               }
-
-               // now read tmp file and write mzIdentML
-               CometWriteMzIdentML::WriteMzIdentML(fpoutd_mzidentml, fpdb, sOutputDecoyMzIdentMLtmp.c_str(), *this);
-
-               fclose(fpoutd_mzidentmltmp);
-               remove(sOutputDecoyMzIdentMLtmp.c_str());
-            }
-
-            if (!g_staticParams.options.bOutputSqtStream && !g_staticParams.iIndexDb)
-            {
-               time_t tEndTime;
-
-               time(&tEndTime);
-               int iElapsedTime = (int)difftime(tEndTime, tStartTime);
-
-               strftime(g_staticParams.szDate, 26, "%m/%d/%Y, %I:%M:%S %p", localtime(&tEndTime));
-               strOut = " Search end:    " + string(g_staticParams.szDate);
-
-               int hours, mins, secs;
-
-               hours = (int)(iElapsedTime/3600);
-               mins = (int)(iElapsedTime/60) - (hours*60);
-               secs = (int)(iElapsedTime%60);
-
-               if (hours)
-                  strOut += ", " + std::to_string(hours) + "h:" + std::to_string(mins) + "m:" + std::to_string(secs) + "s\n\n";
-               else
-                  strOut += ", " + std::to_string(mins) + "m:" + std::to_string(secs) + "s\n\n";
-
-               logout(strOut);
-            }
-         }
-
-         if (fpidx != NULL)
-            fclose(fpidx);
-         if (fpfasta != NULL)
-            fclose(fpfasta);
-      }
-
-      //MH: Deallocate spectral processing memory.
-      CometPreprocess::DeallocateMemory(g_staticParams.options.iNumThreads);
-
-      // Deallocate search memory
-      CometSearch::DeallocateMemory(g_staticParams.options.iNumThreads);
-
-      if (NULL != fpout_pepxml)
-      {
-         fclose(fpout_pepxml);
-         fpout_pepxml = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputPepXML.c_str());
-      }
-
-      if (NULL != fpoutd_pepxml)
-      {
-         fclose(fpoutd_pepxml);
-         fpoutd_pepxml = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputDecoyPepXML.c_str());
-      }
-
-      if (NULL != fpout_mzidentml)
-      {
-         fclose(fpout_mzidentml);
-         fpout_mzidentml = NULL;
-         if (iTotalSpectraSearched == 0)
-         {
-            remove(sOutputMzIdentML.c_str());
-            remove(sOutputMzIdentMLtmp.c_str());
-         }
-      }
-
-      if (NULL != fpoutd_mzidentml)
-      {
-         fclose(fpoutd_mzidentml);
-         fpoutd_mzidentml = NULL;
-         if (iTotalSpectraSearched == 0)
-         {
-            remove(sOutputDecoyMzIdentML.c_str());
-            remove(sOutputDecoyMzIdentMLtmp.c_str());
-         }
-      }
-
-      if (NULL != fpout_percolator)
-      {
-         fclose(fpout_percolator);
-         fpout_percolator = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputPercolator.c_str());
-      }
-
-      if (NULL != fpout_sqt)
-      {
-         fclose(fpout_sqt);
-         fpout_sqt = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputSQT.c_str());
-      }
-
-      if (NULL != fpoutd_sqt)
-      {
-         fclose(fpoutd_sqt);
-         fpoutd_sqt = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputDecoySQT.c_str());
-      }
-
-      if (NULL != fpoutd_sqt)
-      {
-         fclose(fpoutd_sqt);
-         fpoutd_sqt = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputDecoySQT.c_str());
-      }
-
-      if (NULL != fpout_txt)
-      {
-         fclose(fpout_txt);
-         fpout_txt = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputTxt.c_str());
-      }
-
-      if (NULL != fpoutd_txt)
-      {
-         fclose(fpoutd_txt);
-         fpoutd_txt = NULL;
-         if (iTotalSpectraSearched == 0)
-            remove(sOutputDecoyTxt.c_str());
-      }
-
-      if (iTotalSpectraSearched == 0)
-         bBlankSearchFile = true;
-
-      g_staticParams.inputFile.szBaseName[0] = '\0';
-
-      if (!bSucceeded)
-         break;
-   }
-
-   if (g_staticParams.iIndexDb == 1) // clean fragment ion index
-   {
-      free(g_bIndexPrecursors);       // allocated in InitializeStaticParams
-
-      for (unsigned int iMass = 0; iMass < g_massRange.uiMaxFragmentArrayIndex; ++iMass)
-      {
-         if (g_iFragmentIndex[iMass] != NULL)
-         {
-            delete[] g_iFragmentIndex[iMass];
-         }
-      }
-      delete[] g_iFragmentIndex;
-      delete[] g_iCountFragmentIndex;
-   }
-
-   if (g_staticParams.iIndexDb) // for either index search
-      std::cout << " - done. (" << CometMassSpecUtils::ElapsedTime(tGlobalStartTime) << ")" << endl << endl;
-
-   if (g_staticParams.options.iPrintAScoreProScore)
-      DeleteAScoreDllInterface(g_AScoreInterface);
-
-   if (bBlankSearchFile)
-      return false;
+   // Build search session with run-level flags.
+   SearchSession session(g_cometStatus);
+   session.bPerformDatabaseSearch = g_bPerformDatabaseSearch;
+   session.bPerformSpecLibSearch  = g_bPerformSpecLibSearch;
+
+   // Select strategy and create writers, then run the pipeline.
+   std::unique_ptr<ISearchStrategy> pStrategy;
+   if (g_staticParams.iDbType == DbType::FI_DB)
+      pStrategy = std::make_unique<FiStrategy>();
+   else if (g_staticParams.iDbType == DbType::PI_DB)
+      pStrategy = std::make_unique<PiStrategy>();
    else
-      return bSucceeded;
+      pStrategy = std::make_unique<FastaStrategy>();
+
+   // PepXML, mzIdentML, Percolator, Txt first; SQT last (WriteSqt modifies szMod).
+   std::vector<std::unique_ptr<IResultWriter>> vWriters;
+   if (g_staticParams.options.bOutputPepXMLFile)
+      vWriters.push_back(std::make_unique<PepXmlWriter>());
+   if (g_staticParams.options.iOutputMzIdentMLFile)
+      vWriters.push_back(std::make_unique<MzIdentMlWriter>(this));
+   if (g_staticParams.options.bOutputPercolatorFile)
+      vWriters.push_back(std::make_unique<PercolatorWriter>());
+   if (g_staticParams.options.bOutputTxtFile)
+      vWriters.push_back(std::make_unique<TxtWriter>());
+   if (g_staticParams.options.bOutputSqtFile || g_staticParams.options.bOutputSqtStream)
+      vWriters.push_back(std::make_unique<SqtWriter>());
+
+   Pipeline pipeline(std::move(pStrategy), std::move(vWriters), this);
+   bSucceeded = pipeline.run(session, g_pvInputFiles, *tp);
+
+   return bSucceeded;
 }
 
 
+// Shared by InitializeSingleSpectrumSearch() and InitializeSingleSpectrumMS1Search() --
+// previously each had its own separate mutex, so concurrent first-time MS1+MS2 init from
+// two C# Tasks (which the API permits; only the shipped driver happens to init
+// sequentially) could run both functions' bodies at once. Both call the same
+// InitializeStaticParams() (guarded only by a plain, non-atomic bool -- safe only because
+// nothing else races it) and both fillPool() the same ThreadPool (no internal lock of its
+// own) -- one shared mutex serializes the two init paths against each other, closing both
+// races at once.
+static std::mutex g_initSingleSpectrumMutex;
+
 bool CometSearchManager::InitializeSingleSpectrumSearch()
 {
-
-   // Skip doing if already completed successfully.
-   if (singleSearchInitializationComplete)
+   // Fast path: atomic acquire-load avoids data race while bypassing the mutex
+   // when initialization is already complete.
+   if (singleSearchInitializationComplete.load(std::memory_order_acquire))
       return true;
 
+   std::lock_guard<std::mutex> lock(g_initSingleSpectrumMutex);
+
+   // Double-check under the lock (relaxed is sufficient: the mutex provides
+   // the required happens-before relationship).
+   if (singleSearchInitializationComplete.load(std::memory_order_relaxed))
+      return true;
+
+   // Initialization code (no manual unlock needed!)
    if (!InitializeStaticParams())
       return false;
 
    if (!ValidateSequenceDatabaseFile())
       return false;
 
+   // g_staticParams.iDbType is already set by this point: InitializeStaticParams() (called
+   // just above) reads an existing .idx file's own IndexSearchType: header line via
+   // CometPeptideIndex::ParsePeptideIndexHeader(), or ValidateSequenceDatabaseFile() (also
+   // already called) set it from index_search_type for the "auto-build a missing .idx"
+   // case -- see docs/20260811_restore_idx_header_mods.md. Nothing here re-derives the mode;
+   // this block only clears the build-request flags once the mode is known, for the "file
+   // already exists" case (an auto-build still in progress has no file yet, so fpCheck below
+   // fails to open and this is a no-op, leaving bCreate*Index as ValidateSequenceDatabaseFile()
+   // set them).
+   size_t databaseLen = strlen(g_staticParams.databaseInfo.szDatabase);
+   if (databaseLen >= 4 && strstr(g_staticParams.databaseInfo.szDatabase + databaseLen - 4, ".idx"))
+   {
+      FILE* fpCheck = fopen(g_staticParams.databaseInfo.szDatabase, "rb");
+      if (fpCheck)
+      {
+         fclose(fpCheck);
+
+         if (g_staticParams.iDbType == DbType::PI_DB)
+         {
+            g_staticParams.options.bCreatePeptideIndex = false;
+            g_bPeptideIndexRead = false;
+         }
+         else if (g_staticParams.iDbType == DbType::FI_DB)
+         {
+            g_staticParams.options.bCreateFragmentIndex = false;
+         }
+      }
+   }
+
+   g_sCometVersion = BuildCometVersionString();
+
    g_staticParams.precalcMasses.iMinus17 = BIN(g_staticParams.massUtility.dH2O);
    g_staticParams.precalcMasses.iMinus18 = BIN(g_staticParams.massUtility.dNH3);
    g_massRange.dMinMass = g_staticParams.options.dPeptideMassLow;
    g_massRange.dMaxMass = g_staticParams.options.dPeptideMassHigh;
 
-   bool bSucceeded;
    //MH: Allocate memory shared by threads during spectral processing.
-   bSucceeded = CometPreprocess::AllocateMemory(g_staticParams.options.iNumThreads);
+   bool bSucceeded = CometPreprocess::AllocateMemory(g_staticParams.options.iNumThreads);
    if (!bSucceeded)
-      return bSucceeded;
+      return false;
 
    // Allocate memory shared by threads during search
    bSucceeded = CometSearch::AllocateMemory(g_staticParams.options.iNumThreads);
    if (!bSucceeded)
-      return bSucceeded;
+      return false;
 
    ThreadPool* tp = _tp;
-   tp->fillPool(g_staticParams.options.iNumThreads < 0 ? 0 : g_staticParams.options.iNumThreads - 1);
 
-   // Load databases
-   CometFragmentIndex sqSearch;
-
-   if (g_staticParams.options.bCreatePeptideIndex)
+   try
    {
-      // WritePeptideIndex calls RunSearch just to query fasta and generate uniq peptide list
-      bSucceeded = CometPeptideIndex::WritePeptideIndex(tp);
-      if (!bSucceeded)
-         return bSucceeded;
+      tp->fillPool(g_staticParams.options.iNumThreads);
    }
-   if (g_staticParams.options.bCreateFragmentIndex)
+   catch (const std::exception& e)
    {
-      bSucceeded = CreateFragmentIndex();
-
-      if (!bSucceeded)
-         return bSucceeded;
+      string strErrorMsg = " Error - thread pool initialization failed: " + std::string(e.what()) + "\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
    }
 
-   if (g_staticParams.iIndexDb == 1 && !g_bPlainPeptideIndexRead)
+   if (g_staticParams.iDbType == DbType::FI_DB)
    {
-      sqSearch.ReadPlainPeptideIndex();
-      sqSearch.CreateFragmentIndex(tp);
+      // Load databases
+      CometFragmentIndex sqSearch;
+
+      if (g_staticParams.options.bCreateFragmentIndex)
+      {
+         bSucceeded = CreateFragmentIndex();
+         if (!bSucceeded)
+            return false;
+
+         // DoSearch() (called inside CreateFragmentIndex) calls DeallocateMemory()
+         // after writing the .idx file. Re-allocate here so AcquirePoolSlot() has
+         // a valid _pbSearchMemoryPool when worker threads start searching.
+         bSucceeded = CometSearch::AllocateMemory(g_staticParams.options.iNumThreads);
+         if (!bSucceeded)
+            return false;
+      }
+
+      if (g_staticParams.iDbType == DbType::FI_DB && !g_bPlainPeptideIndexRead)
+      {
+         if (!CometPeptideIndex::ReadPeptideIndex(true))   // RTS: InitializeSingleSpectrumSearch()
+         {
+            string strErrorMsg = " Error - failed to read fragment index in InitializeSingleSpectrumSearch().\n";
+            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+            logerr(strErrorMsg);
+            return false;
+         }
+         if (!sqSearch.CreateFragmentIndex(tp, true))
+         {
+            string strErrorMsg = " Error - failed to build in-memory fragment index in InitializeSingleSpectrumSearch().\n";
+            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+            logerr(strErrorMsg);
+            return false;
+         }
+
+         if (g_staticParams.options.iPrintAScoreProScore)
+         {
+            // normally set at end of InitializeStaticParams; must do here again after
+            // CometPeptideIndex::ReadPeptideIndex() for single spectrum search
+            SetAScoreOptions(g_AScoreOptions);
+            //       PrintAScoreOptions(g_AScoreOptions);
+
+                     // Create the AScoreDllInterface using the factory function
+            g_AScoreInterface = CreateAScoreDllInterface();
+            if (!g_AScoreInterface)
+            {
+               std::cerr << "Failed to create AScore interface." << std::endl;
+               return false;
+            }
+         }
+      }
+
+      // Freeze index (make immutable); already set in CometPeptideIndex::ReadPeptideIndex()
+      // but doing here again to be safe for no good reason.
+      g_bPlainPeptideIndexRead = true;
+   }
+
+   // Detect peptide index from .idx file header and load into memory.
+   // This runs once under the singleSearchInitializationComplete atomic guard.
+   if (g_staticParams.iDbType == DbType::PI_DB && !g_bPeptideIndexRead)
+   {
+      // Mirrors the FI_DB branch above: if the requested .idx doesn't exist yet,
+      // ValidateSequenceDatabaseFile() already set bCreatePeptideIndex=true (and left
+      // database_name pointing at the .idx path CometPeptideIndex::WritePeptideIndex()
+      // needs to strip/restore -- see its own comment). Before index_search_type existed,
+      // RTS could never reach PI_DB mode without an existing PI-format .idx already on
+      // disk (dispatch was header-sniffed), so this auto-build path was previously
+      // unreachable for PI_DB, not merely untested.
+      if (g_staticParams.options.bCreatePeptideIndex)
+      {
+         if (!CometPeptideIndex::WritePeptideIndex(tp))
+         {
+            string strErrorMsg = " Error - failed to build peptide index in InitializeSingleSpectrumSearch().\n";
+            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+            logerr(strErrorMsg);
+            return false;
+         }
+
+         // WritePeptideIndex() calls RunSearch internally to digest the FASTA, which
+         // calls CometSearch::DeallocateMemory() before returning. Re-allocate here so
+         // AcquirePoolSlot() has a valid _pbSearchMemoryPool when worker threads start
+         // searching (mirrors the FI_DB branch's identical re-allocation above).
+         bSucceeded = CometSearch::AllocateMemory(g_staticParams.options.iNumThreads);
+         if (!bSucceeded)
+            return false;
+      }
+
+      if (!CometPeptideIndex::ReadPeptideIndex(true))   // RTS: InitializeSingleSpectrumSearch()
+      {
+         string strErrorMsg = " Error - failed to read peptide index in InitializeSingleSpectrumSearch().\n";
+         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+         logerr(strErrorMsg);
+         return false;
+      }
+
+      // Re-initialize fragment masses from .idx header so they match
+      // the static/variable mods used when building the index.
+      // Without this, pdAAMassFragment retains values from
+      // InitializeStaticParams() which may have double-applied static mods.
+      if (!CometSearch::InitializeMassesFromPeptideIndex())
+      {
+         string strErrorMsg = " Error - failed to parse .idx header for mass initialization.\n";
+         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+         logerr(strErrorMsg);
+         return false;
+      }
+
+      // Search memory (pbDuplFragment arrays) is already allocated by the
+      // unconditional CometSearch::AllocateMemory() call earlier in this function;
+      // nothing deallocates it on the PI_DB path before here.
 
       if (g_staticParams.options.iPrintAScoreProScore)
       {
-         SetAScoreOptions(g_AScoreOptions);  // normally set at end of InitializeStaticParams; must do here again after ReadPlainPeptideIndex for single spectrum search
-//       PrintAScoreOptions(g_AScoreOptions);
+         // Mirrors the FI_DB branch above -- without this, g_AScoreInterface stays
+         // NULL for the entire session (CometSearch::EnsurePeptideIndexLoaded()'s own
+         // AScoreInterface-creation code never runs for RTS PI_DB, since it's gated on
+         // g_bPeptideIndexFullyInitialized being false, and this function already set
+         // it to true above before that code path is ever reached).
+         SetAScoreOptions(g_AScoreOptions);
 
-         // Create the AScoreDllInterface using the factory function
          g_AScoreInterface = CreateAScoreDllInterface();
          if (!g_AScoreInterface)
          {
-            std::cerr << "Failed to create AScore interface." << std::endl;
-            exit(1);
+            string strErrorMsg = " Error - failed to create AScore interface.\n";
+            g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+            logerr(strErrorMsg);
+            return false;
          }
       }
+
+      g_bPeptideIndexRead = true;
+
+      // Mass-init and (if enabled) AScorePro setup above are both done, so
+      // EnsurePeptideIndexLoaded()'s unlocked fast-path check can safely treat the
+      // index as fully ready from here on -- without this, every RTS query would take
+      // EnsurePeptideIndexLoaded()'s locked slow path forever, since nothing else in
+      // this exclusively-mutexed one-time init ever sets that flag.
+      g_bPeptideIndexFullyInitialized = true;
    }
 
-   singleSearchInitializationComplete = true;
+   // --- End: peptide index initialization for iDbType == 2 ---
+
+   // Release-store ensures all initialization writes above are visible to any
+   // thread that subsequently observes this flag as true.
+   singleSearchInitializationComplete.store(true, std::memory_order_release);
+
 
    return true;
 }
 
 
+// Does NOT reset g_bPeptideIndexRead/g_bPlainPeptideIndexRead or free
+// g_vRawPeptides/MOD_SEQS_POOL/MOD_NUMBERS_POOL/g_dbIndexVariants/CometPeptideIndex::
+// GetVModSlotForAllModsIdx()'s cached slot map -- see the PROCESS-LIFETIME note above
+// CometPeptideIndex::ReadPeptideIndex()'s PermuteIndexPeptideMods() call for why a partial
+// reset here (clearing just the two guard bools) would be actively worse than the current
+// behavior, not better. Every current caller (RealtimeSearch.exe, rts_repro.cpp, batch
+// comet.exe) calls Initialize.../Finalize... exactly once, immediately before the process
+// exits, so this is a documented process-lifetime limitation, not a live bug.
 void CometSearchManager::FinalizeSingleSpectrumSearch()
 {
-   if (singleSearchInitializationComplete)
+   if (singleSearchInitializationComplete.load(std::memory_order_acquire))
    {
       // Deallocate search memory
-      CometSearch::DeallocateMemory(singleSearchThreadCount);
+      CometSearch::DeallocateMemory(g_staticParams.options.iNumThreads);
+
+      // Deallocate preprocessing memory allocated in InitializeSingleSpectrumSearch()
+      CometPreprocess::DeallocateMemory(g_staticParams.options.iNumThreads);
 
       if (g_staticParams.options.iPrintAScoreProScore)
          DeleteAScoreDllInterface(g_AScoreInterface);
 
-      singleSearchInitializationComplete = false;
+      singleSearchInitializationComplete.store(false, std::memory_order_release);
    }
 }
 
 
-bool CometSearchManager::InitializeSingleSpectrumMS1Search()
+// Task 1.1 + 1.2: Load reference library once during init; fix thread pool deadlock
+bool CometSearchManager::InitializeSingleSpectrumMS1Search(const double dMaxQueryRT)
 {
-   // Skip doing if already completed successfully.
-   if (singleSearchMS1InitializationComplete)
+   if (singleSearchMS1InitializationComplete.load(std::memory_order_acquire))
+      return true;
+
+   std::lock_guard<std::mutex> lock(g_initSingleSpectrumMutex);
+
+   if (singleSearchMS1InitializationComplete.load(std::memory_order_relaxed))
       return true;
 
    if (!InitializeStaticParams())
       return false;
 
-   if (!ValidateSpecLibFile())
+   // _tp may already be created by InitializeSingleSpectrumSearch(); if so, reuse it.
+   // If not, create it here.
+   if (_tp == nullptr)
+      _tp = new ThreadPool();
+
+   try
+   {
+      _tp->fillPool(g_staticParams.options.iNumThreads);
+   }
+   catch (const std::exception& e)
+   {
+      string strErrorMsg = " Error - thread pool initialization failed: " + std::string(e.what()) + "\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
+   }
+
+   // Task 1.1: Load reference library ONCE, here in init (single-threaded context).
+   // After this call, g_vSpecLib is populated and g_bSpecLibRead == true.
+   if (!CometSpecLib::LoadSpecLibMS1Raw(_tp, dMaxQueryRT, &dMaxSpecLibRT))
       return false;
 
-   // these two mean nothing for MS1
-   g_massRange.dMinMass = g_staticParams.options.dPeptideMassLow;
-   g_massRange.dMaxMass = g_staticParams.options.dPeptideMassHigh;
-
-   bool bSucceeded;
-   //MH: Allocate memory shared by threads during spectral processing.
-   bSucceeded = CometPreprocess::AllocateMemory(g_staticParams.options.iNumThreads);
-   if (!bSucceeded)
-      return bSucceeded;
-
-   // Allocate memory shared by threads during search
-   bSucceeded = CometSearch::AllocateMemory(g_staticParams.options.iNumThreads);
-   if (!bSucceeded)
-      return bSucceeded;
-
-   pMS1Aligner.reset();
-
-   ThreadPool* tp = _tp;
-   tp->fillPool(g_staticParams.options.iNumThreads < 0 ? 0 : g_staticParams.options.iNumThreads - 1);
-
-   singleSearchMS1InitializationComplete = true;
-
+   singleSearchMS1InitializationComplete.store(true, std::memory_order_release);
    return true;
 }
 
 
 void CometSearchManager::FinalizeSingleSpectrumMS1Search()
 {
-   if (singleSearchMS1InitializationComplete)
+   if (singleSearchMS1InitializationComplete.load(std::memory_order_acquire))
    {
-      // Deallocate search memory
-      CometSearch::DeallocateMemory(singleSearchThreadCount);
-      singleSearchMS1InitializationComplete = false;
+      // MS1 init (InitializeSingleSpectrumMS1Search) never allocates the CometSearch
+      // pool -- it only loads g_vSpecLib. Do not deallocate it here; that pool belongs
+      // to the independent MS2 lifecycle (InitializeSingleSpectrumSearch /
+      // FinalizeSingleSpectrumSearch) and may still be in use by MS2 search threads.
+      singleSearchMS1InitializationComplete.store(false, std::memory_order_release);
    }
 }
 
@@ -3793,117 +2821,272 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
    if (!InitializeSingleSpectrumSearch())
       return false;
 
-   // tRealTimeStart used to track elapsed search time and to exit if g_staticParams.options.iMaxIndexRunTime is surpased
-   g_staticParams.tRealTimeStart = std::chrono::high_resolution_clock::now();
+   bool bSucceeded = true;
 
-   // We need to reset some of the static variables in-between input files
-   CometPreprocess::Reset();
-
-#ifdef PERF_DEBUG
-   // print set search parameters
-   std::map<std::string, CometParam*> mapParams = GetParamsMap();
-   for (std::map<std::string, CometParam*>::iterator it = mapParams.begin(); it != mapParams.end(); ++it)
-   {
-      if (it->first != "[COMET_ENZYME_INFO]")
-      {
-         printf("OK parameter name=\"%s\" value=\"%s\"\n", it->first.c_str(), it->second->GetStringValue().c_str());
-      }
-   }
+#ifdef RTS_TIMING
+   using hrc = std::chrono::high_resolution_clock;
+   using chus = std::chrono::microseconds;
+   auto   tTimingStart     = hrc::now();
+   auto   tTimingMark      = tTimingStart;
+   long long llPreprocess  = 0;
+   long long llRunSearch   = 0;
+   long long llSort        = 0;
+   long long llCalcSP      = 0;
+   long long llCalcEValue  = 0;
+   long long llCalcDeltaCn = 0;
+   long long llCalcAScore  = 0;
+   long long llResults     = 0;
 #endif
 
-   // IMPORTANT: From this point onwards, because we've loaded some
-   // spectra, we MUST "goto cleanup_results" before exiting the loop,
-   // or we will create a memory leak!
+   // Obtain the thread-local raw-data buffer managed by RtsScratch.
+   // This avoids a per-spectrum new[]/delete[] of iArraySizeGlobal doubles
+   // (~40 KB) while also ensuring the pool is initialised for this thread.
+   // After PreprocessSingleSpectrumThreadLocal returns, the buffer holds
+   // the binned sqrt-intensity spectrum needed for fragment-ion matching below.
+   double* pdTmpSpectrum = CometPreprocess::GetRtsRawDataBuffer();
 
-   string sTmpDB;
-   double* pdTmpSpectrum = new double[g_staticParams.iArraySizeGlobal];  // use this to determine most intense b/y-ions masses to report back
+   // Step 1: Preprocess into a thread-local Query* (does NOT touch session.queries)
+#ifdef RTS_TIMING
+   tTimingMark = hrc::now();
+#endif
+   Query* pQuery = CometPreprocess::PreprocessSingleSpectrumThreadLocal(
+      iPrecursorCharge, dMZ, pdMass, pdInten, iNumPeaks, pdTmpSpectrum);
+#ifdef RTS_TIMING
+   llPreprocess = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
 
-   bool bSucceeded = CometPreprocess::PreprocessSingleSpectrum(iPrecursorCharge, dMZ, pdMass, pdInten, iNumPeaks, pdTmpSpectrum);
+   if (pQuery == nullptr)
+   {
+      return false;
+   }
 
+/*
+   // Validate the sparse matrix spectrum for pQuery is valid and not empty after preprocessing (e.g. all peaks filtered out).
+   // first check if first dimension of ppSparseFastXcorrData is non-null
+   bool bEmpty = true;
+   int iMax = pQuery->_spectrumInfoInternal.iArraySize / SPARSE_MATRIX_SIZE;
+   for (int i = 0; i < iMax; ++i)
+   {
+      if (pQuery->ppfSparseFastXcorrData[i] != nullptr)
+      {
+         bEmpty = false;
+         break;
+      }
+   }
+   if (!bEmpty)
+   {
+      printf("OK this spectrum is not empty\n");
+   }
+   else
+      return false;
+*/
+
+   // Record per-query start time for iMaxIndexRunTime timeout (thread-safe; avoids writing to global)
+   pQuery->tSearchStart = std::chrono::high_resolution_clock::now();
+
+   // Step 3: Run the fragment index search on the thread-local Query*
+   // This uses the new RunSearch(Query*) overload that allocates its own
+   // pbDuplFragment and never touches session.queries or _ppbDuplFragmentArr.
+#ifdef RTS_TIMING
+   tTimingMark = hrc::now();
+#endif
+   bSucceeded = CometSearch::RunSearch(pQuery);
+#ifdef RTS_TIMING
+   llRunSearch = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
+
+   FILE* fp = NULL;
    int iSize;
    int takeSearchResultsN;
-   ThreadPool* tp = _tp;  // filled in InitializeSingleSpectrumSearch
-   FILE* fp = NULL;
 
    if (!bSucceeded)
       goto cleanup_results;
 
-   if (g_pvQuery.empty())
-   {
-      delete[] pdTmpSpectrum;
-      return false; // no search to run
-   }
-   bSucceeded = AllocateResultsMem();
-
-   int iWhichQuery;
-
-   if (!bSucceeded)
-      goto cleanup_results;
-
-   iWhichQuery = 0; // dealing with one query
-
-   Query* pQuery;
-   pQuery = g_pvQuery.at(iWhichQuery);  // there's only a single query spectrum
-
-   g_massRange.dMinMass = pQuery->_pepMassInfo.dPeptideMassToleranceMinus;
-   g_massRange.dMaxMass = g_pvQuery.at(g_pvQuery.size() - 1)->_pepMassInfo.dPeptideMassTolerancePlus;
-
-   if (g_massRange.dMaxMass - g_massRange.dMinMass > g_massRange.dMinMass)
-      g_massRange.bNarrowMassRange = true;  // unused in this context but setting here anyways
-   else
-      g_massRange.bNarrowMassRange = false;
-
-   g_sCometVersion = comet_version;
-
-   // Now that spectra are loaded to memory and sorted, do search.
-   bSucceeded = CometSearch::RunSearch(tp);
-
-   iSize = g_pvQuery.at(0)->iMatchPeptideCount;
+   iSize = pQuery->iMatchPeptideCount;
    if (iSize > g_staticParams.options.iNumStored)
       iSize = g_staticParams.options.iNumStored;
 
-   if (iSize > 1)
-   {
-      std::sort(pQuery->_pResults, pQuery->_pResults + iSize, CometPostAnalysis::SortFnXcorr);
-   }
-
-   takeSearchResultsN = topN; // return up to the top N results, or iSize
-
+   takeSearchResultsN = topN;
    if (takeSearchResultsN > iSize)
       takeSearchResultsN = iSize;
 
-   if (bSucceeded && pQuery->iMatchPeptideCount > 0)
+   if (g_staticParams.options.iMaxIndexRunTime > 0)
    {
-      CometPostAnalysis::CalculateSP(pQuery->_pResults, 0, takeSearchResultsN);
-      CometPostAnalysis::CalculateEValue(iWhichQuery, 0);
-      CometPostAnalysis::CalculateDeltaCn(iWhichQuery);
+      auto tNow = std::chrono::high_resolution_clock::now();
+      auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+      if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+         goto cleanup_results;
+   }
+
+#ifdef RTS_TIMING
+   tTimingMark = hrc::now();
+#endif
+   if (iSize > 1)
+   {
+      // Only a prefix needs to be fully, correctly sorted -- the rest of
+      // _pResults[0, iSize) never gets read again this call:
+      //  - the output-extraction loop below only reads [0, takeSearchResultsN)
+      //  - CalculateSP() only reads [0, takeSearchResultsN) (CometPostAnalysis.cpp:498)
+      //  - CalculateEValue() does not depend on sort order at all -- dExpect is a
+      //    pure function of each entry's own fXcorr (CometPostAnalysis.cpp:1403-1430)
+      //  - CalculateDeltaCn() -> CalculateDeltaCnsAndRank() walks up to
+      //    iNumPeptideOutputLines + 1 entries and DOES depend on adjacency-based
+      //    sort order to compute delta-Cn/rank correctly for the entries actually
+      //    returned (CometPostAnalysis.cpp:269-363) -- this is the binding
+      //    constraint whenever it exceeds takeSearchResultsN.
+      // iNumStored is already >= iNumPeptideOutputLines + 1 (enforced at
+      // CometSearchManager.cpp:1393-1395), so clamping to iSize (<= iNumStored)
+      // can only shrink the bound when the search itself found fewer than
+      // iNumPeptideOutputLines + 1 candidates -- never invalidate it.
+      int iSortBound = takeSearchResultsN;
+      if (g_staticParams.options.iNumPeptideOutputLines + 1 > iSortBound)
+         iSortBound = g_staticParams.options.iNumPeptideOutputLines + 1;
+      if (iSortBound > iSize)
+         iSortBound = iSize;
+
+      std::partial_sort(pQuery->_pResults, pQuery->_pResults + iSortBound,
+         pQuery->_pResults + iSize, CometPostAnalysis::SortFnXcorr);
+   }
+#ifdef RTS_TIMING
+   llSort = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
+
+   // Step 4: Post-analysis using Query* overloads (no session.queries access)
+   if (pQuery->iMatchPeptideCount > 0)
+   {
+      if (g_staticParams.options.iMaxIndexRunTime > 0)
+      {
+         auto tNow = std::chrono::high_resolution_clock::now();
+         auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+         if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+            goto cleanup_results;
+      }
+
+#ifdef RTS_TIMING
+      tTimingMark = hrc::now();
+#endif
+      CometPostAnalysis::CalculateSP(pQuery->_pResults, pQuery, takeSearchResultsN);
+#ifdef RTS_TIMING
+      llCalcSP = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+      tTimingMark = hrc::now();
+#endif
+
+      if (g_staticParams.options.iMaxIndexRunTime > 0)
+      {
+         auto tNow = std::chrono::high_resolution_clock::now();
+         auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+         if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+            goto cleanup_results;
+      }
+
+      CometPostAnalysis::CalculateEValue(pQuery, false);
+#ifdef RTS_TIMING
+      llCalcEValue = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+      tTimingMark = hrc::now();
+#endif
+
+      if (g_staticParams.options.iMaxIndexRunTime > 0)
+      {
+         auto tNow = std::chrono::high_resolution_clock::now();
+         auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+         if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+            goto cleanup_results;
+      }
+
+      CometPostAnalysis::CalculateDeltaCn(pQuery);
+#ifdef RTS_TIMING
+      llCalcDeltaCn = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
 
       if ((g_staticParams.options.iPrintAScoreProScore == -1 || g_staticParams.options.iPrintAScoreProScore > 0)
-         && g_pvQuery.at(0)->_pResults[0].cHasVariableMod == HasVariableModType_AScorePro)
+         && pQuery->_pResults[0].cHasVariableMod == HasVariableModType_AScorePro)
       {
-         CometPostAnalysis::CalculateAScorePro(0, g_AScoreInterface);
+         bool bHasTerminalVariableMod = false;
+         if (pQuery->_pResults[0].piVarModSites[pQuery->_pResults[0].usiLenPeptide] != 0
+            || pQuery->_pResults[0].piVarModSites[pQuery->_pResults[0].usiLenPeptide + 1] != 0)
+         {
+            bHasTerminalVariableMod = true;
+         }
+         if (!bHasTerminalVariableMod)
+         {
+            if (g_staticParams.options.iMaxIndexRunTime > 0)
+            {
+               auto tNow = std::chrono::high_resolution_clock::now();
+               auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+               if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+                  goto cleanup_results;
+            }
+
+#ifdef RTS_TIMING
+            tTimingMark = hrc::now();
+#endif
+            CometPostAnalysis::CalculateAScorePro(pQuery, g_AScoreInterface);
+#ifdef RTS_TIMING
+            llCalcAScore = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
+         }
       }
    }
    else
+   {
       goto cleanup_results;
+   }
 
-   bSucceeded = !g_cometStatus.IsError() && !g_cometStatus.IsCancel();
-
-   if (!bSucceeded)
+   if (g_cometStatus.IsCancel())
+   {
+      bSucceeded = false;
       goto cleanup_results;
+   }
 
-   // Open .idx file for retrieving protein names (single-db index mode only).
-   if (!g_bCometPlusMultiIdxMode)
+   if (g_staticParams.options.iMaxIndexRunTime > 0)
+   {
+      auto tNow = std::chrono::high_resolution_clock::now();
+      auto tElapsedTime = std::chrono::duration_cast<std::chrono::milliseconds>(tNow - pQuery->tSearchStart).count();
+      if (tElapsedTime >= g_staticParams.options.iMaxIndexRunTime)
+         goto cleanup_results;
+   }
+
+   // Step 5: Open database file for protein name retrieval.
+   // For indexed databases (FI_DB, PI_DB), names are served from the in-memory
+   // g_pvProteinNameCache populated at init -- no file I/O per spectrum.
+   // For FASTA_DB, we still need to open the file.
+   //
+   // In practice this FASTA_DB branch (and the matching one in Step 6 below) never
+   // executes: RTS single-spectrum search doesn't support FASTA_DB at all, by design --
+   // CometSearch::RunSearch(Query*) only handles FI_DB/PI_DB and returns false for
+   // anything else, and this function's own bSucceeded check right after the RunSearch()
+   // call above goes to cleanup_results before ever reaching here. Confirmed with Jimmy
+   // 2026-08-22; see docs/20260819_fablereview.md's P5 write-up and
+   // docs/RealTimeSearch.md's supported-DB-types summary. Left as dead code rather than
+   // removed, since it costs nothing to keep and documents what *would* be needed if
+   // FASTA_DB RTS support were ever added.
+#ifdef RTS_TIMING
+   tTimingMark = hrc::now();
+#endif
+   if (g_staticParams.iDbType == DbType::FASTA_DB)
    {
       if ((fp = fopen(g_staticParams.databaseInfo.szDatabase, "rb")) == NULL)
       {
-         string strErrorMsg = " Error - cannot read indexed database file \"" + std::string(g_staticParams.databaseInfo.szDatabase)
+         string strErrorMsg = " Error - cannot read database file \"" + std::string(g_staticParams.databaseInfo.szDatabase)
             + "\" " + std::strerror(errno) + "\n.";
-         g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
          logerr(strErrorMsg);
-         return false;
+         bSucceeded = false;
+         goto cleanup_results;
       }
    }
+
+   // Step 6: Extract results from thread-local Query*
+   strReturnPeptide.reserve(strReturnPeptide.size() + takeSearchResultsN);
+   strReturnProtein.reserve(strReturnProtein.size() + takeSearchResultsN);
+   matchedFragments.reserve(matchedFragments.size() + takeSearchResultsN);
+   scores.reserve(scores.size() + takeSearchResultsN);
+
+   // Reused across results (this call) and across spectra (this thread) instead of
+   // being declared fresh per result -- see docs/20260714_rtspostprocessing.md
+   // finding 5. This function is the RTS single-spectrum entry point only (never
+   // called from the batch multi-threaded path), so thread_local is safe here.
+   thread_local std::vector<string> tl_vProteinTargets;
+   thread_local std::vector<string> tl_vProteinDecoys;
 
    for (int iWhichResult = 0; iWhichResult < takeSearchResultsN; ++iWhichResult)
    {
@@ -3919,7 +3102,7 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
       vector<Fragment> eachMatchedFragments;
 
       if (iSize > 0 && pQuery->_pResults[iWhichResult].fXcorr > g_staticParams.options.dMinimumXcorr
-            && pQuery->_pResults[iWhichResult].usiLenPeptide > 0)
+         && pQuery->_pResults[iWhichResult].usiLenPeptide > 0)
       {
          Results* pOutput = pQuery->_pResults;
 
@@ -3929,9 +3112,9 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
          // n-term variable mod
          if (pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide] != 0)
          {
-            std::stringstream ss;
-            ss << "n[" << std::fixed << std::setprecision(4) << pOutput[iWhichResult].pdVarModSites[pOutput[iWhichResult].usiLenPeptide] << "]";
-            eachStrReturnPeptide += ss.str();
+            char szMod[32];
+            snprintf(szMod, sizeof(szMod), "n[%.4f]", pOutput[iWhichResult].pdVarModSites[pOutput[iWhichResult].usiLenPeptide]);
+            eachStrReturnPeptide += szMod;
          }
 
          for (int i = 0; i < pOutput[iWhichResult].usiLenPeptide; ++i)
@@ -3940,83 +3123,205 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
 
             if (pOutput[iWhichResult].piVarModSites[i] != 0)
             {
-               std::stringstream ss;
-               ss << "[" << std::fixed << std::setprecision(4) << pOutput[iWhichResult].pdVarModSites[i] << "]";
-               eachStrReturnPeptide += ss.str();
+               char szMod[32];
+               snprintf(szMod, sizeof(szMod), "[%.4f]", pOutput[iWhichResult].pdVarModSites[i]);
+               eachStrReturnPeptide += szMod;
             }
          }
 
          // c-term variable mod
          if (pOutput[iWhichResult].piVarModSites[pOutput[iWhichResult].usiLenPeptide + 1] != 0)
          {
-            std::stringstream ss;
-            ss << "c[" << std::fixed << std::setprecision(4) << pOutput[iWhichResult].pdVarModSites[pOutput[iWhichResult].usiLenPeptide + 1] << "]";
-            eachStrReturnPeptide += ss.str();
+            char szMod[32];
+            snprintf(szMod, sizeof(szMod), "c[%.4f]", pOutput[iWhichResult].pdVarModSites[pOutput[iWhichResult].usiLenPeptide + 1]);
+            eachStrReturnPeptide += szMod;
          }
          eachStrReturnPeptide += "." + std::string(1, pOutput[iWhichResult].cNextAA);
 
-         std::vector<string> vProteinTargets;  // store vector of target protein names
-         std::vector<string> vProteinDecoys;   // store vector of decoy protein names
-         std::vector<string>::iterator it;
+         // Protein name retrieval.
+         // Indexed DB (FI_DB, PI_DB): look up the in-memory cache built at init time.
+         // FASTA_DB: seek and read from the file handle opened above.
+         int iLenDecoyPrefix = (int)strlen(g_staticParams.szDecoyPrefix);
 
-         int iPrintTargetDecoy = 0;
-         unsigned int uiNumTotProteins = 0;
-         bool bReturnFullProteinString = true;
+         tl_vProteinTargets.clear();
+         tl_vProteinDecoys.clear();
+         std::vector<string>& vProteinTargets = tl_vProteinTargets;
+         std::vector<string>& vProteinDecoys = tl_vProteinDecoys;
 
-         CometMassSpecUtils::GetProteinNameString(fp, iWhichQuery, iWhichResult, iPrintTargetDecoy,
-               bReturnFullProteinString, &uiNumTotProteins, vProteinTargets, vProteinDecoys);
+         if (g_staticParams.iDbType != DbType::FASTA_DB)
+         {
+            comet_fileoffset_t lEntry = pOutput[iWhichResult].lProteinFilePosition;
+            int iPrintDuplicateProteinCt = 0;
 
+            // An internal (pseudo-reverse) decoy hit -- decoy_search = 1, PI_DB's
+            // AnalyzePeptideIndex() reversal and, once supported, FI_DB's too -- carries
+            // the TARGET's protein-list row (StorePeptideI() routes it to
+            // pWhichDecoyProtein with the same lProteinFilePosition; see also
+            // docs/20260914_FI_internal_decoys.md Section 4.5). Its protein names
+            // therefore never carry the decoy prefix, so classifying by name alone
+            // (the only test here before this fix) reported every internal decoy as a
+            // target -- the reversed peptide reached the C# layer indistinguishable from
+            // a real identification. The decoy-string loop below prepends the prefix only
+            // when it isn't already present, so FASTA-level decoy names from a
+            // target-decoy index are not double-prefixed.
+            //
+            // Walk the two per-result protein-bucket lists separately, exactly as
+            // GetProteinNameString() does: a row can carry BOTH (CheckDuplicateI() merges a
+            // self-palindromic internal decoy into its identical target, attaching the
+            // decoy bucket to pWhichDecoyProtein while pWhichProtein keeps the target's),
+            // and that row must report the target names bare and the decoy names prefixed.
+            // Within each bucket a name that already carries the prefix (a FASTA-level decoy
+            // from a target-decoy index) still goes to the decoy list. The legacy single
+            // lProteinFilePosition row is used only when both lists are empty.
+            // max_duplicate_proteins caps the ADDITIONAL names: the first resolved name is
+            // always reported (max_duplicate_proteins = 0 -> exactly one protein), then the cap
+            // applies across both lists -- same count/break semantics as the single loop this
+            // replaced, which appended a name before testing the cap.
+            // protein-scoped terminal mod on this PSM -> only proteins where the peptide is at that terminus
+            const unsigned char ucTermMask = CometMassSpecUtils::ProteinTermContextMask(
+               pOutput[iWhichResult].piVarModSites, pOutput[iWhichResult].usiLenPeptide);
+
+            auto resolveBucket = [&](comet_fileoffset_t lBucket, bool bDecoyList)
+            {
+               if (lBucket < 0 || (size_t)lBucket >= g_pvProteinsList.size())
+                  return;
+
+               ProteinsListCSR::Row row = g_pvProteinsList.at(lBucket);
+               for (size_t j = 0; j < row.size(); ++j)
+               {
+                  if (iPrintDuplicateProteinCt > 0
+                     && iPrintDuplicateProteinCt >= g_staticParams.options.iMaxDuplicateProteins)
+                  {
+                     break;
+                  }
+
+                  if (!ProteinsListCSR::flagsSatisfy(row.flags(j), ucTermMask))
+                     continue;
+
+                  const unsigned int* itProt = &row[j];
+                  if (*itProt >= g_pvProteinNameCache.size())   // rows hold name-section ordinals (Phase 4)
+                     continue;
+
+                  const string& sName = g_pvProteinNameCache[*itProt];
+                  if (bDecoyList || !strncmp(sName.c_str(), g_staticParams.szDecoyPrefix, iLenDecoyPrefix))
+                     vProteinDecoys.push_back(sName);
+                  else
+                     vProteinTargets.push_back(sName);
+
+                  iPrintDuplicateProteinCt++;
+               }
+            };
+
+            if (pOutput[iWhichResult].pWhichProtein.empty() && pOutput[iWhichResult].pWhichDecoyProtein.empty())
+            {
+               resolveBucket(lEntry, false);
+            }
+            else
+            {
+               for (const auto& protEntry : pOutput[iWhichResult].pWhichProtein)
+                  resolveBucket(protEntry.lWhichProtein, false);
+               for (const auto& protEntry : pOutput[iWhichResult].pWhichDecoyProtein)
+                  resolveBucket(protEntry.lWhichProtein, true);
+            }
+         }
+         else
+         {
+            // Non-indexed (FASTA) path: read protein names from the open file handle.
+            // Dead in practice -- see Step 5's comment above for why FASTA_DB never
+            // reaches this function's body at all.
+            char szProteinName[WIDTH_REFERENCE];
+            int iPrintDuplicateProteinCt = 0;
+
+            if (pOutput[iWhichResult].pWhichProtein.size() > 0)
+            {
+               for (auto itProt = pOutput[iWhichResult].pWhichProtein.begin(); itProt != pOutput[iWhichResult].pWhichProtein.end(); ++itProt)
+               {
+                  comet_fseek(fp, (*itProt).lWhichProtein, SEEK_SET);
+                  if (fgets(szProteinName, WIDTH_REFERENCE, fp) == NULL)
+                  {
+                     // error
+                  }
+                  szProteinName[WIDTH_REFERENCE - 1] = '\0';
+                  while (strlen(szProteinName) > 0
+                     && (szProteinName[strlen(szProteinName) - 1] == '\n'
+                        || szProteinName[strlen(szProteinName) - 1] == '\r'))
+                  {
+                     szProteinName[strlen(szProteinName) - 1] = '\0';
+                  }
+                  vProteinTargets.push_back(szProteinName);
+                  iPrintDuplicateProteinCt++;
+                  if (iPrintDuplicateProteinCt > g_staticParams.options.iMaxDuplicateProteins)
+                     break;
+               }
+            }
+
+            if (pOutput[iWhichResult].pWhichDecoyProtein.size() > 0)
+            {
+               for (auto itProt = pOutput[iWhichResult].pWhichDecoyProtein.begin(); itProt != pOutput[iWhichResult].pWhichDecoyProtein.end(); ++itProt)
+               {
+                  if (iPrintDuplicateProteinCt >= g_staticParams.options.iMaxDuplicateProteins)
+                     break;
+                  comet_fseek(fp, (*itProt).lWhichProtein, SEEK_SET);
+                  if (fgets(szProteinName, WIDTH_REFERENCE, fp) == NULL)
+                  {
+                     // error
+                  }
+                  szProteinName[WIDTH_REFERENCE - 1] = '\0';
+                  while (strlen(szProteinName) > 0
+                     && (szProteinName[strlen(szProteinName) - 1] == '\n'
+                        || szProteinName[strlen(szProteinName) - 1] == '\r'))
+                  {
+                     szProteinName[strlen(szProteinName) - 1] = '\0';
+                  }
+                  vProteinDecoys.push_back(szProteinName);
+                  iPrintDuplicateProteinCt++;
+               }
+            }
+         }
+
+         // Build the protein string from targets and decoys
          bool bPrintDelim = false;
-         if (iPrintTargetDecoy != 2)  // if not decoy only, print target proteins
+         for (auto itProt = vProteinTargets.begin(); itProt != vProteinTargets.end(); ++itProt)
          {
-            for (it = vProteinTargets.begin(); it != vProteinTargets.end(); ++it)
+            if (bPrintDelim)
+               eachStrReturnProtein += " ; ";
+            else
+               bPrintDelim = true;
+
+            string sTmp = *itProt;
+            std::replace(sTmp.begin(), sTmp.end(), ';', ',');
+            eachStrReturnProtein += sTmp;
+         }
+
+         for (auto itProt = vProteinDecoys.begin(); itProt != vProteinDecoys.end(); ++itProt)
+         {
+            if (bPrintDelim)
+               eachStrReturnProtein += " ; ";
+            else
+               bPrintDelim = true;
+
+            string sTmp;
+            if ((*itProt).starts_with(g_staticParams.szDecoyPrefix))
+               sTmp = *itProt;
+            else
             {
-               if (bPrintDelim)
-                  eachStrReturnProtein += " ; ";
-               else
-                  bPrintDelim = true;
-
-               string sTmp = *it;
-               std::replace(sTmp.begin(), sTmp.end(), ';', ',');  // since ';' is the delimiter between proteins, change all occurrences to ','
-               eachStrReturnProtein += sTmp;
+               sTmp = g_staticParams.szDecoyPrefix;
+               sTmp += *itProt;
             }
+
+            std::replace(sTmp.begin(), sTmp.end(), ';', ',');
+            eachStrReturnProtein += sTmp;
          }
 
-         if (iPrintTargetDecoy != 1)  // if not target only, print decoy proteins
-         {
-            for (it = vProteinDecoys.begin(); it != vProteinDecoys.end(); ++it)
-            {
-               if (bPrintDelim)
-                  eachStrReturnProtein += " ; ";
-               else
-                  bPrintDelim = true;
-
-               string sTmp = g_staticParams.szDecoyPrefix;
-               sTmp += *it;
-               std::replace(sTmp.begin(), sTmp.end(), ';', ',');  // since ';' is the delimiter between proteins, change all occurrences to ','
-               eachStrReturnProtein += sTmp;
-            }
-         }
-
-         score.xCorr = pOutput[iWhichResult].fXcorr;                      // xcorr
-         score.dCn = pOutput[iWhichResult].fDeltaCn;                      // deltaCn
-         score.dSp = pOutput[iWhichResult].fScoreSp;                      // prelim score
-         score.dExpect = pOutput[iWhichResult].dExpect;                   // E-value
-         score.mass = pOutput[iWhichResult].dPepMass - PROTON_MASS;       // calc neutral pep mass
-         score.matchedIons = pOutput[iWhichResult].usiMatchedIons;        // ions matched
-         score.totalIons = pOutput[iWhichResult].usiTotalIons;            // ions tot
-         score.dAScorePro = pOutput[iWhichResult].fAScorePro;             // AScore
-         score.sAScoreProSiteScores = pOutput[iWhichResult].sAScoreProSiteScores; // AScore site-specific
-
-         int iMinLength = g_staticParams.options.peptideLengthRange.iEnd;
-         for (int x = 0; x < iSize; ++x)
-         {
-            int iLen = (int)strlen(pOutput[x].szPeptide);
-            if (iLen == 0)
-               break;
-            if (iLen < iMinLength)
-               iMinLength = iLen;
-         }
+         score.xCorr = pOutput[iWhichResult].fXcorr;
+         score.dCn = pOutput[iWhichResult].fDeltaCn;
+         score.dSp = pOutput[iWhichResult].fScoreSp;
+         score.dExpect = pOutput[iWhichResult].dExpect;
+         score.mass = pOutput[iWhichResult].dPepMass - PROTON_MASS;
+         score.matchedIons = pOutput[iWhichResult].usiMatchedIons;
+         score.totalIons = pOutput[iWhichResult].usiTotalIons;
+         score.dAScorePro = pOutput[iWhichResult].fAScorePro;
+         score.sAScoreProSiteScores = pOutput[iWhichResult].sAScoreProSiteScores;
 
          // Conversion table from b/y ions to the other types (a,c,x,z)
          const double ionMassesRelative[NUM_ION_SERIES] =
@@ -4048,13 +3353,13 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
 
          // mods at peptide length +1 and +2 are for n- and c-terminus
          if (g_staticParams.variableModParameters.bVarModSearch
-               && (pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide] != 0))
+            && (pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide] != 0))
          {
             dBion += g_staticParams.variableModParameters.varModList[pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide] - 1].dVarModMass;
          }
 
          if (g_staticParams.variableModParameters.bVarModSearch
-               && (pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide + 1] != 0))
+            && (pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide + 1] != 0))
          {
             dYion += g_staticParams.variableModParameters.varModList[pQuery->_pResults[iWhichResult].piVarModSites[pQuery->_pResults[iWhichResult].usiLenPeptide + 1] - 1].dVarModMass;
          }
@@ -4068,6 +3373,13 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
             bAddNtermFragmentNeutralLoss[iMod] = false;
             bAddCtermFragmentNeutralLoss[iMod] = false;
          }
+
+         // Upper bound on matched fragments (ignoring neutral losses, which are
+         // comparatively rare) -- avoids repeated push_back() reallocation growth
+         // for longer peptides / higher charge states / multiple ion series enabled.
+         eachMatchedFragments.reserve((size_t)(pQuery->_pResults[iWhichResult].usiLenPeptide - 1)
+            * pQuery->_spectrumInfoInternal.usiMaxFragCharge
+            * g_staticParams.ionInformation.iNumIonSeriesUsed);
 
          // Generate pdAAforward for pQuery->_pResults[iWhichResult].szPeptide.
          for (int i = 0; i < pQuery->_pResults[iWhichResult].usiLenPeptide - 1; ++i)
@@ -4086,7 +3398,6 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
                   dYion += pQuery->_pResults[iWhichResult].pdVarModSites[iPos];
             }
 
-            map<int, double>::iterator it;
             for (int ctCharge = 1; ctCharge <= pQuery->_spectrumInfoInternal.usiMaxFragCharge; ++ctCharge)
             {
                // calculate every ion series the user specified
@@ -4100,7 +3411,7 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
 
                   bool isNTerm = (ionSeries <= ION_SERIES_C);
 
-                  // get the fragment mass if it is n- or c-terimnus
+                  // get the fragment mass if it is n- or c-terminus
                   double mass = (isNTerm) ? dBion : dYion;
                   int fragNumber = i + 1;
 
@@ -4137,12 +3448,11 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
 
                            if (dNLmass == 0.0 || g_staticParams.variableModParameters.varModList[iMod].dVarModMass == 0.0)
                            {
-                              continue;  // continue if this iMod entry has no mod mass or no NL mass specified
+                              continue;
                            }
 
                            if (isNTerm)
                            {
-                              // if have not already come across n-term mod residue for variable mod iMod, see if position i contains the variable mod
                               if (!bAddNtermFragmentNeutralLoss[iMod] && pOutput[iWhichResult].piVarModSites[i] == iMod + 1)
                               {
                                  bAddNtermFragmentNeutralLoss[iMod] = true;
@@ -4159,7 +3469,7 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
                            if ((isNTerm && !bAddNtermFragmentNeutralLoss[iMod])
                               || (!isNTerm && !bAddCtermFragmentNeutralLoss[iMod]))
                            {
-                              continue;  // no fragment NL yet in peptide so continue
+                              continue;
                            }
 
                            double dNLfragMz = mz - (dNLmass / ctCharge);
@@ -4185,16 +3495,16 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
       }
       else
       {
-         eachStrReturnPeptide = "";  // peptide
-         eachStrReturnProtein = "";  // protein
-         score.xCorr = -999  ;       // xcorr
-         score.dSp = 0;        // prelim score
-         score.dExpect = 999;      // E-value
-         score.mass = 0;        // calc neutral pep mass
-         score.matchedIons = 0;        // ions matched
-         score.totalIons = 0;        // ions tot
-         score.dAScorePro = 0;        // AScore
-         score.dCn = 0;        // dCn
+         eachStrReturnPeptide = "";
+         eachStrReturnProtein = "";
+         score.xCorr = -999;
+         score.dSp = 0;
+         score.dExpect = 999;
+         score.mass = 0;
+         score.matchedIons = 0;
+         score.totalIons = 0;
+         score.dAScorePro = 0;
+         score.dCn = 0;
          score.sAScoreProSiteScores.clear();
       }
 
@@ -4218,13 +3528,6 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
             if (pQuery->_pResults[0].piVarModSites[pQuery->_pResults[0].usiLenPeptide + 1] != 0)
                dCalcPepMass += pQuery->_pResults[0].pdVarModSites[pQuery->_pResults[0].usiLenPeptide + 1];
          }
-         double dExpMass = dMZ * iPrecursorCharge - (iPrecursorCharge - 1.0) * PROTON_MASS;
-         if (fabs(dCalcPepMass - dExpMass) > 0.2)
-         {
-            printf("OK %s, dCalcPepMass %0.4lf, pepmass %0.3lf, expmass %0.4lf\n",
-               g_pvQuery.at(0)->_pResults[0].szPeptide, dCalcPepMass, g_pvQuery.at(0)->_pResults[0].dPepMass, dExpMass);
-            getchar();
-         }
       }
 
       strReturnPeptide.push_back(eachStrReturnPeptide);
@@ -4232,24 +3535,29 @@ bool CometSearchManager::DoSingleSpectrumSearchMultiResults(const int topN,
       matchedFragments.push_back(eachMatchedFragments);
       scores.push_back(score);
    }
-
-   if (fp != NULL)
-      fclose(fp);
+#ifdef RTS_TIMING
+   llResults = std::chrono::duration_cast<chus>(hrc::now() - tTimingMark).count();
+#endif
 
 cleanup_results:
 
-   // Deleting each Query object in the vector calls its destructor, which
-   // frees the spectral memory (see definition for Query in CometDataInternal.h).
-   for (auto it = g_pvQuery.begin(); it != g_pvQuery.end(); ++it)
-      delete (*it);
+#ifdef RTS_TIMING
+   {
+      long long llTotal = std::chrono::duration_cast<chus>(hrc::now() - tTimingStart).count();
+      printf("TIMING\t%.4f\t%d\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\t%lld\n",
+             dMZ, iPrecursorCharge,
+             llPreprocess, llRunSearch, llSort, llCalcSP, llCalcEValue, llCalcDeltaCn, llCalcAScore, llResults, llTotal);
+   }
+#endif
 
-   g_pvQuery.clear();
+   // Clean up the thread-local Query* - its destructor frees spectral memory
+   // (pfFastXcorrData, pfFastXcorrDataNL, etc.)
+   // The _pResults and _pDecoys arrays were allocated by PreprocessSingleSpectrumCore.
+   if (fp != NULL)
+      fclose(fp);
 
-   // Clean up the input files vector
-   g_staticParams.vectorMassOffsets.clear();
-   g_staticParams.precursorNLIons.clear();
-
-   delete[] pdTmpSpectrum;
+   delete pQuery;
+   // pdTmpSpectrum is owned by the thread-local RtsScratch pool; do not delete.
 
    return bSucceeded;
 }
@@ -4258,78 +3566,65 @@ cleanup_results:
 // Load all MS1 from raw file. Then search each MS1 query.
 bool CometSearchManager::DoMS1SearchMultiResults(const double dMaxMS1RTDiff,
                                                  const double dMaxQueryRT,
-                                                 const int /*topN*/,
+                                                 const int topN,
                                                  const double dQueryRT,
                                                  double* pdMass,
                                                  double* pdInten,
                                                  int iNumPeaks,
                                                  vector<CometScoresMS1>& scoresMS1)
 {
-   bool bSucceeded = false;
-   double dMatchedSpecLibRT = 0.0;
-   double dLinearRegressionRT = 0.0;
+   // Phase 3 / Task 3.2: Verify init completed before any search call.
+   // InitializeSingleSpectrumMS1Search() must be called (and return) before
+   // any thread calls DoMS1SearchMultiResults(). The C# Task.Run() scheduling
+   // provides a happens-before guarantee for all writes made during init.
+   if (!singleSearchMS1InitializationComplete.load(std::memory_order_acquire))
+   {
+      string strErrorMsg = " Error - DoMS1SearchMultiResults() called before InitializeSingleSpectrumMS1Search() completed.\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
+   }
+
+   // At this point g_vSpecLib and g_bSpecLibRead are guaranteed visible and immutable.
 
    if (iNumPeaks == 0)
       return false;
 
-   bSucceeded = InitializeSingleSpectrumMS1Search();
-   if (bSucceeded == false)
-      return bSucceeded;
+   // Task 2.1: Create thread-local QueryMS1* - no global state touched.
+   QueryMS1* pQueryMS1 = CometPreprocess::PreprocessMS1SingleSpectrumThreadLocal(pdMass, pdInten, iNumPeaks);
 
-   g_pvQueryMS1.clear();
+   if (pQueryMS1 == nullptr)
+      return false;
 
-   ThreadPool* tp = _tp;  // filled in InitializeSingleSpectrumSearch
+   // Task 2.2: Run search using thread-local overload - reads only g_vSpecLib (immutable).
+   vector<CometScoresMS1> localScores;
+   bool bSucceeded = CometSearch::RunMS1Search(pQueryMS1, dQueryRT, dMaxMS1RTDiff, dMaxSpecLibRT, dMaxQueryRT, localScores);
 
-   //Load all MS1 spectrum from file
-   if (g_bSpecLibRead == false)
-      CometSpecLib::LoadSpecLibMS1Raw(tp, dMaxQueryRT, &dMaxSpecLibRT);
-
-   // Process current MS1
-   bSucceeded = CometPreprocess::PreprocessMS1SingleSpectrum(pdMass, pdInten, iNumPeaks);
-
-   if (!bSucceeded)
-      goto cleanup_results;
-
-   if (g_pvQueryMS1.empty())
-      return false; // no search to run
-
-   bSucceeded = AllocateResultsMemMS1();
-
-   if (!bSucceeded)
-      goto cleanup_results;
-
-   QueryMS1* pQueryMS1;
-   pQueryMS1 = g_pvQueryMS1.at(0);
-   pQueryMS1->_pSpecLibResultsMS1.fDotProduct = 0.0;
-   pQueryMS1->_pSpecLibResultsMS1.fRTime = 0.0;
-   pQueryMS1->_pSpecLibResultsMS1.iWhichSpecLib = 0;
-
-   bSucceeded = CometSearch::RunMS1Search(tp, dQueryRT, dMaxMS1RTDiff, dMaxSpecLibRT, dMaxQueryRT);
-
-   // pass best RT match to regression
-   dMatchedSpecLibRT = pQueryMS1->_pSpecLibResultsMS1.fRTime;
-   dLinearRegressionRT = pMS1Aligner.processRetentionMatch(dQueryRT, dMatchedSpecLibRT);
-
-   if (bSucceeded)
+   if (bSucceeded && !localScores.empty())
    {
-      CometScoresMS1 scoreMS1;
-      scoreMS1.fDotProduct = pQueryMS1->_pSpecLibResultsMS1.fDotProduct;
-//      scoreMS1.fRTime = pQueryMS1->_pSpecLibResultsMS1.fRTime;
-      scoreMS1.fRTime = (float)dLinearRegressionRT;
-      scoreMS1.iScanNumber = pQueryMS1->_pSpecLibResultsMS1.iWhichSpecLib;
-      scoresMS1.push_back(scoreMS1);
+      // Pass best RT match to the global regression aligner.
+      // pMS1Aligner accumulates RT history across all scans in the run, so it
+      // must be shared. Protect it with its dedicated mutex.
+      double dMatchedSpecLibRT = localScores[0].fRTime;
+
+      Threading::LockMutex(g_ms1AlignerMutex);
+      double dLinearRegressionRT = pMS1Aligner.processRetentionMatch(dQueryRT, dMatchedSpecLibRT);
+      Threading::UnlockMutex(g_ms1AlignerMutex);
+
+      // Overwrite the RT with the regression-adjusted value
+      localScores[0].fRTime = (float)dLinearRegressionRT;
+
+      scoresMS1 = std::move(localScores);
    }
-   else
-      goto cleanup_results;
 
-cleanup_results:
-
-   // Deleting each Query object in the vector calls its destructor, which
-   // frees the spectral memory (see definition for Query in CometDataInternal.h).
-   for (auto it = g_pvQuery.begin(); it != g_pvQuery.end(); ++it)
-      delete (*it);
-
-   g_pvQuery.clear();
+   // Task 2.3: Clean up thread-local QueryMS1*
+   if (pQueryMS1->pfFastXcorrData != nullptr)
+   {
+      delete[] pQueryMS1->pfFastXcorrData;
+      pQueryMS1->pfFastXcorrData = nullptr;
+   }
+   delete pQueryMS1;
+   pQueryMS1 = nullptr;
 
    return bSucceeded;
 }
@@ -4341,17 +3636,17 @@ cleanup_results:
 bool CometSearchManager::ReadProteinVarModFilterFile()
 {
    FILE* fp;
-   char szBuf[512];
+   char szBuf[WIDTH_REFERENCE];
 
    if ((fp = fopen(g_staticParams.variableModParameters.sProteinLModsListFile.c_str(), "r")) != NULL)
    {
       printf(" Protein variable modifications filter:\n");
 
-      while (fgets(szBuf, 512, fp))
+      while (fgets(szBuf, WIDTH_REFERENCE, fp))
       {
          if (strlen(szBuf) > 3)
          {
-            char szProtein[512];
+            char szProtein[WIDTH_REFERENCE];
             int iWhichMod;
 
             if (sscanf(szBuf, "%d %s", &iWhichMod, szProtein) == 2)
@@ -4420,6 +3715,19 @@ void CometSearchManager::SetAScoreOptions(AScoreProCpp::AScoreOptions& options)
 {
    using namespace AScoreProCpp;
 
+   // Start from a default-constructed options object so this function is idempotent. It is
+   // called more than once on the same global g_AScoreOptions in some paths (Pipeline::init
+   // and then CometSearch::EnsurePeptideIndexLoaded() for a batch PI_DB search; the RTS init
+   // paths call it after ReadPeptideIndex()), and the static-mod block at the end applies
+   // each static mod to the options' residue-mass table with the CUMULATIVE
+   // AminoAcidMasses::modifyAminoAcidMass() (+=). Without this reset a second call added
+   // e.g. add_C_cysteine to cysteine a second time, so every C-containing theoretical
+   // fragment AScorePro built was off by +57.02 in the indexed batch mode only -- the same
+   // PSM with byte-identical AScorePro inputs scored 15.06 in FASTA_DB and 12.78 in PI_DB
+   // (docs/20260914_FI_internal_decoys.md D6). Every field below is set explicitly, so
+   // resetting first changes nothing for a first call.
+   options = AScoreProCpp::AScoreOptions();
+
    std::vector<std::string> ionSeriesList;
    unsigned int uiIonSeriesMask = 0;
    bool bSetNeutralLossMask = false;
@@ -4434,8 +3742,18 @@ void CometSearchManager::SetAScoreOptions(AScoreProCpp::AScoreOptions& options)
       {
          AScoreProCpp::PeptideMod pepMod;
 
+         // AScorePro localizes residue-site mods only; Comet skips it for any PSM carrying a
+         // terminal variable mod (CometPostAnalysis.cpp). Register the residue letters only --
+         // the terminal codes n, c, ^, $ are not amino acids -- and skip a slot that has none.
+         std::string sResidues;
+         for (const char* pc = g_staticParams.variableModParameters.varModList[i].szVarModChar; *pc; ++pc)
+            if (*pc != 'n' && *pc != 'c' && *pc != '^' && *pc != '$')
+               sResidues += *pc;
+         if (sResidues.empty())
+            continue;
+
          pepMod.setSymbol(i + 1 + '0');
-         pepMod.setResidues(g_staticParams.variableModParameters.varModList[i].szVarModChar);
+         pepMod.setResidues(sResidues.c_str());
          pepMod.setMass(g_staticParams.variableModParameters.varModList[i].dVarModMass);
          pepMod.setIsNTerm(false);
          pepMod.setIsCTerm(false);
@@ -4602,6 +3920,18 @@ void CometSearchManager::SetAScoreOptions(AScoreProCpp::AScoreOptions& options)
          masses.modifyCTermMass(mod.getMass());
       }
    }
+
+   // Position-restricted slots need AScorePro's peptidoform filter (CalculateAScorePro());
+   // decided once here rather than per PSM. The generation bump makes each thread refresh
+   // its private copy of these options.
+   g_bAScoreRestrictedSlots = false;
+   for (int i = 0; i < 9; ++i)   // AScorePro sees variable_mod01-09 (symbols '1'-'9')
+   {
+      const VarMods& vm = g_staticParams.variableModParameters.varModList[i];
+      if (vm.iVarModTermDistance != -1 && !isEqual(vm.dVarModMass, 0.0) && vm.szVarModChar[0] != '-')
+         g_bAScoreRestrictedSlots = true;
+   }
+   g_uiAScoreOptionsGeneration++;
 }
 
 

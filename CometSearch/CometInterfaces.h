@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -34,7 +34,7 @@ public:
       virtual bool DoSearch() = 0;
       virtual bool InitializeSingleSpectrumSearch() = 0;
       virtual void FinalizeSingleSpectrumSearch() = 0;
-      virtual bool InitializeSingleSpectrumMS1Search() = 0;
+      virtual bool InitializeSingleSpectrumMS1Search(const double dMaxQueryRT) = 0;
       virtual void FinalizeSingleSpectrumMS1Search() = 0;
       virtual bool DoSingleSpectrumSearchMultiResults(const int topN,
                                                       const int iPrecursorCharge,
@@ -85,7 +85,7 @@ public:
    ICometSearchManager *GetCometSearchManager();
    void ReleaseCometSearchManager();
 
-   static ThreadPool* _tp;
+   [[maybe_unused]] static ThreadPool* _tp;
 }
 
 #endif // _COMETINTERFACES_H_

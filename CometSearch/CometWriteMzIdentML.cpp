@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -40,54 +40,71 @@ CometWriteMzIdentML::~CometWriteMzIdentML()
 
 void CometWriteMzIdentML::WriteMzIdentMLTmp(FILE *fpout,
                                             FILE *fpoutd,
-                                            FILE *fpdb,
-                                            int iBatchNum)
+                                            int iBatchNum,
+                                            const vector<Query*>& queries)
 {
    int i;
 
    // Print temporary results in tab-delimited file
    if (g_staticParams.options.iDecoySearch == 2)
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintTmpPSM(i, 1, iBatchNum, fpout);
-      }
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintTmpPSM(i, 2, iBatchNum, fpoutd);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         PrintTmpPSM(i, 1, iBatchNum, fpout, queries);
+      for (i=0; i<(int)queries.size(); ++i)
+         PrintTmpPSM(i, 2, iBatchNum, fpoutd, queries);
    }
    else
    {
-      for (i=0; i<(int)g_pvQuery.size(); ++i)
-      {
-         if (!CometMassSpecUtils::QueryHasNovelTargetResult(fpdb, i))
-            continue;
-         PrintTmpPSM(i, 0, iBatchNum, fpout);
-      }
+      for (i=0; i<(int)queries.size(); ++i)
+         PrintTmpPSM(i, 0, iBatchNum, fpout, queries);
    }
-
-   fflush(fpout);
 }
 
 
 void CometWriteMzIdentML::WriteMzIdentML(FILE *fpout,
                                          FILE *fpdb,
                                          string sTmpFile,
-                                         CometSearchManager &searchMgr)
+                                         CometSearchManager &searchMgr,
+                                         bool bIdxNoFasta)
 {
    WriteMzIdentMLHeader(fpout);
 
    // now loop through sTmpFile file, wr
-   ParseTmpFile(fpout, fpdb, sTmpFile, searchMgr);
+   ParseTmpFile(fpout, fpdb, sTmpFile, searchMgr, bIdxNoFasta);
 
+   // Note: on failure, ParseTmpFile already reports via g_cometStatus/logerr; still
+   // close out the document so the caller gets a well-formed (if incomplete) file
+   // instead of a truncated one.
    fprintf(fpout, "</MzIdentML>\n");
 }
 
+
+
+// Resolve one protein reference written to the .mzid tmp file into its accession. For a
+// plain FASTA search the value is the byte offset of the '>' line in the FASTA; for an
+// FI_DB/PI_DB search it is the protein's ordinal in the .idx name section (what
+// g_pvProteinsList rows hold after a load), resolved through g_pvProteinNameCache exactly as
+// GetProteinNameString() does -- seeking the .idx by that small integer would land in the
+// header text and yield garbage accessions.
+static void ResolveTmpProteinName(FILE *fpdb,
+                                  long lOffset,
+                                  char *szProteinName)
+{
+   if (g_staticParams.iDbType != DbType::FASTA_DB)
+   {
+      szProteinName[0] = '\0';
+      if (lOffset >= 0 && (size_t)lOffset < g_pvProteinNameCache.size())
+      {
+         const string& sName = g_pvProteinNameCache[(size_t)lOffset];
+         size_t tPos = sName.find_first_of(" \t\n\v\f\r");   // accession = first token, as fscanf("%s") would read
+         string sAcc = (tPos == string::npos) ? sName : sName.substr(0, tPos);
+         strncpy(szProteinName, sAcc.c_str(), WIDTH_REFERENCE - 1);
+         szProteinName[WIDTH_REFERENCE - 1] = '\0';
+      }
+      return;
+   }
+   CometMassSpecUtils::GetProteinName(fpdb, lOffset, szProteinName);
+}
 
 bool CometWriteMzIdentML::WriteMzIdentMLHeader(FILE *fpout)
 {
@@ -97,7 +114,7 @@ bool CometWriteMzIdentML::WriteMzIdentMLHeader(FILE *fpout)
    char szModel[SIZE_FILE];
 
    time(&tTime);
-   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", localtime(&tTime));
+   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", comet_localtime(&tTime));
 
    // Get msModel + msManufacturer from mzXML. Easy way to get from mzML too?
    CometWritePepXML::ReadInstrument(szManufacturer, szModel);
@@ -120,8 +137,6 @@ bool CometWriteMzIdentML::WriteMzIdentMLHeader(FILE *fpout)
    fprintf(fpout, "  </AnalysisSoftware>\n");
    fprintf(fpout, " </AnalysisSoftwareList>\n");
 
-   fflush(fpout);
-
    return true;
 }
 
@@ -129,7 +144,8 @@ bool CometWriteMzIdentML::WriteMzIdentMLHeader(FILE *fpout)
 bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
                                        FILE *fpdb,
                                        string sTmpFile,
-                                       CometSearchManager &searchMgr)
+                                       CometSearchManager &searchMgr,
+                                       bool bIdxNoFasta)
 {
    std::vector<MzidTmpStruct> vMzidTmp; // vector to store entire tmp output
    std::vector<long> vProteinTargets;   // store vector of target protein file offsets
@@ -146,13 +162,22 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
 
    if (!ifsTmpFile.is_open())
    {
-      printf(" Error cannot read tmp file \"%s\"\n", sTmpFile.c_str());
-      exit(1);
+      std::string strErrorMsg = " Error cannot read tmp file \"" + sTmpFile + "\"\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
    }
 
    std::string strLine;  // line
    std::string strTmpPep;
    std::string strLocal;
+
+   // Guard against a corrupt/truncated tmp file (e.g. a prior crash or a disk-full
+   // write): a malformed numeric field would otherwise throw an uncaught
+   // std::invalid_argument/out_of_range out of stoi/stod/stof/at() and kill the
+   // whole process, including an embedding RTS host.
+   try
+   {
 
    while (std::getline(ifsTmpFile, strLine))
    {
@@ -309,14 +334,14 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
 
    // print DBSequence element
    std::vector<long>::iterator it;
-   char szProteinName[512];
+   char szProteinName[WIDTH_REFERENCE];
    string strProteinName;
    string strProteinSeq;
 
    bool bPrintSequences = false;
    if (g_staticParams.options.iOutputMzIdentMLFile == 2) // print sequences in DBSequence
    {
-      if (g_staticParams.iIndexDb)
+      if (g_staticParams.iDbType != DbType::FASTA_DB)
          bPrintSequences = false;
       else
          bPrintSequences = true;
@@ -326,12 +351,12 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
    {
       if (*it >= 0)
       {
-         CometMassSpecUtils::GetProteinName(fpdb, *it, szProteinName);
+         ResolveTmpProteinName(fpdb, *it, szProteinName);
          strProteinName = szProteinName;
          CometMassSpecUtils::EscapeString(strProteinName);
          fprintf(fpout, "  <DBSequence id=\"%s\" accession=\"%s\" searchDatabase_ref=\"DB\"", strProteinName.c_str(), strProteinName.c_str());
 
-         if (bPrintSequences && !g_bIdxNoFasta)
+         if (bPrintSequences && !bIdxNoFasta)
          {
             CometMassSpecUtils::GetProteinSequence(fpdb, *it, strProteinSeq);
             if (strProteinSeq.size() > 0)
@@ -353,7 +378,7 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
    {
       if (*it >= 0)
       {
-         CometMassSpecUtils::GetProteinName(fpdb, *it, szProteinName);
+         ResolveTmpProteinName(fpdb, *it, szProteinName);
          strProteinName = szProteinName;
          CometMassSpecUtils::EscapeString(strProteinName);
          fprintf(fpout, "  <DBSequence id=\"%s%s\" accession=\"%s%s\" searchDatabase_ref=\"DB\" />\n",
@@ -469,7 +494,7 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
                         iStartResidue = stoi(strOffset2);
                         iEndResidue = iStartResidue + (int)strPeptide.length() - 1;
 
-                        CometMassSpecUtils::GetProteinName(fpdb, lOffset, szProteinName);
+                        ResolveTmpProteinName(fpdb, lOffset, szProteinName);
                         strProteinName = szProteinName;
                         CometMassSpecUtils::EscapeString(strProteinName);
 
@@ -515,7 +540,7 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
                         iStartResidue = stoi(strOffset2);
                         iEndResidue = iStartResidue + (int)strPeptide.length() - 1;
 
-                        CometMassSpecUtils::GetProteinName(fpdb, lOffset, szProteinName);
+                        ResolveTmpProteinName(fpdb, lOffset, szProteinName);
                         strProteinName = szProteinName;
                         CometMassSpecUtils::EscapeString(strProteinName);
 
@@ -598,6 +623,14 @@ bool CometWriteMzIdentML::ParseTmpFile(FILE *fpout,
    fprintf(fpout, " </DataCollection>\n");
 
    return true;
+   }
+   catch (const std::exception &e)
+   {
+      std::string strErrorMsg = " Error parsing mzid temp file \"" + sTmpFile + "\": " + e.what() + "\n";
+      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
+      logerr(strErrorMsg);
+      return false;
+   }
 }
 
 
@@ -620,7 +653,7 @@ void CometWriteMzIdentML::WriteMods(FILE *fpout,
    WriteStaticMod(fpout, searchMgr, "add_L_leucine");
    WriteStaticMod(fpout, searchMgr, "add_I_isoleucine");
    WriteStaticMod(fpout, searchMgr, "add_N_asparagine");
-   WriteStaticMod(fpout, searchMgr, "add_O_ornithine");
+   WriteStaticMod(fpout, searchMgr, "add_O_pyrrolysine");
    WriteStaticMod(fpout, searchMgr, "add_D_aspartic_acid");
    WriteStaticMod(fpout, searchMgr, "add_Q_glutamine");
    WriteStaticMod(fpout, searchMgr, "add_K_lysine");
@@ -633,7 +666,7 @@ void CometWriteMzIdentML::WriteMods(FILE *fpout,
    WriteStaticMod(fpout, searchMgr, "add_W_tryptophan");
    WriteStaticMod(fpout, searchMgr, "add_B_user_amino_acid");
    WriteStaticMod(fpout, searchMgr, "add_J_user_amino_acid");
-   WriteStaticMod(fpout, searchMgr, "add_U_user_amino_acid");
+   WriteStaticMod(fpout, searchMgr, "add_U_selenocysteine");
    WriteStaticMod(fpout, searchMgr, "add_X_user_amino_acid");
    WriteStaticMod(fpout, searchMgr, "add_Z_user_amino_acid");
 
@@ -906,86 +939,62 @@ void CometWriteMzIdentML::WriteVariableMod(FILE *fpout,
          string strModRef;
          string strModName;
 
-         GetModificationID(varModsParam.szVarModChar[i], varModsParam.dVarModMass, &strModID, &strModRef, &strModName);
+         char c = varModsParam.szVarModChar[i];
 
-         if (varModsParam.szVarModChar[i]=='n' && bWriteTerminalMods)
+         // A slot holding both codes for one terminus ("n^", "c$") is peptide-scoped in the
+         // search (bProteinNtermOnly/bProteinCtermOnly are false), so declare it once, as 'n'/'c'.
+         if ((c == '^' && strchr(varModsParam.szVarModChar, 'n') != NULL)
+               || (c == '$' && strchr(varModsParam.szVarModChar, 'c') != NULL))
+            continue;
+
+         // The UNIMOD lookup knows terminal mods by 'n'/'c'; a protein-terminal code is the
+         // same chemistry at the same terminus, so look it up under that identity.
+         const char cLookup = (c == '^') ? 'n' : (c == '$') ? 'c' : c;
+         GetModificationID(cLookup, varModsParam.dVarModMass, &strModID, &strModRef, &strModName);
+
+         // Terminal codes: 'n'/'c' = any peptide terminus; '^'/'$' = protein N-/C-terminus only.
+         if (c == 'n' || c == 'c' || c == '^' || c == '$')
          {
-            if (varModsParam.iVarModTermDistance == 0 && (varModsParam.iWhichTerm == 1 || varModsParam.iWhichTerm == 3))
+            if (!bWriteTerminalMods)
+               continue;
+
+            const char* szAccession;
+            const char* szName;
+            // massDelta is this variable modification's own mass: a static add_Nterm_protein /
+            // add_Cterm_protein is declared separately as its own fixedMod="true" block and
+            // the per-PSM <Modification> records carry dVarModMass, so folding the static in
+            // here (as the pre-2026.09 writer did) made the protocol disagree with both.
+            const double dMassDelta = varModsParam.dVarModMass;
+
+            if (c == '^')
             {
-               // ignore if N-term mod on C-term
+               szAccession = "MS:1002057"; szName = "modification specificity protein N-term";
+            }
+            else if (c == 'n')
+            {
+               szAccession = "MS:1001189"; szName = "modification specificity peptide N-term";
+            }
+            else if (c == '$')
+            {
+               szAccession = "MS:1002058"; szName = "modification specificity protein C-term";
             }
             else
             {
-               // print this if N-term protein variable mod or a generic N-term mod there's also N-term protein static mod
-               if (varModsParam.iWhichTerm == 0 && varModsParam.iVarModTermDistance == 0)
-               {
-                  fprintf(fpout, "    <SearchModification residues=\".\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n",
-                     varModsParam.dVarModMass + g_staticParams.staticModifications.dAddNterminusProtein);
-
-                  fprintf(fpout, "     <SpecificityRules>\n");
-                  fprintf(fpout, "       <cvParam accession=\"MS:1002057\" cvRef=\"PSI-MS\" name=\"modification specificity protein N-term\" />\n");
-                  fprintf(fpout, "     </SpecificityRules>\n");
-
-                  fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
-                        strModRef.c_str(), strModID.c_str(), strModName.c_str());
-                  fprintf(fpout, "    </SearchModification>\n");
-               }
-               // print this if non-protein N-term variable mod
-               else
-               {
-                  fprintf(fpout, "    <SearchModification residues=\".\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n", varModsParam.dVarModMass);
-
-                  fprintf(fpout, "     <SpecificityRules>\n");
-                  fprintf(fpout, "       <cvParam accession=\"MS:1001189\" cvRef=\"PSI-MS\" name=\"modification specificity peptide N-term\" />\n");
-                  fprintf(fpout, "     </SpecificityRules>\n");
-
-                  fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
-                        strModRef.c_str(), strModID.c_str(), strModName.c_str());
-                  fprintf(fpout, "    </SearchModification>\n");
-               }
+               szAccession = "MS:1001190"; szName = "modification specificity peptide C-term";
             }
+
+            fprintf(fpout, "    <SearchModification residues=\".\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n", dMassDelta);
+            fprintf(fpout, "     <SpecificityRules>\n");
+            fprintf(fpout, "       <cvParam accession=\"%s\" cvRef=\"PSI-MS\" name=\"%s\" />\n", szAccession, szName);
+            fprintf(fpout, "     </SpecificityRules>\n");
+            fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
+                  strModRef.c_str(), strModID.c_str(), strModName.c_str());
+            fprintf(fpout, "    </SearchModification>\n");
          }
-         else if (varModsParam.szVarModChar[i]=='c' && bWriteTerminalMods)
-         {
-            if (varModsParam.iVarModTermDistance == 0 && (varModsParam.iWhichTerm == 0 || varModsParam.iWhichTerm == 2))
-            {
-               // ignore if C-term mod on N-term
-            }
-            else
-            {
-               // print this if C-term protein variable mod or a generic C-term mod there's also C-term protein static mod
-               if (varModsParam.iWhichTerm == 1 && varModsParam.iVarModTermDistance == 0)
-               {
-                  fprintf(fpout, "    <SearchModification residues=\".\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n",
-                     varModsParam.dVarModMass + g_staticParams.staticModifications.dAddCterminusProtein);
-
-                  fprintf(fpout, "     <SpecificityRules>\n");
-                  fprintf(fpout, "       <cvParam accession=\"MS:1002058\" cvRef=\"PSI-MS\" name=\"modification specificity protein C-term\" />\n");
-                  fprintf(fpout, "     </SpecificityRules>\n");
-
-                  fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
-                        strModRef.c_str(), strModID.c_str(), strModName.c_str());
-                  fprintf(fpout, "    </SearchModification>\n");
-               }
-               // print this if non-protein C-term variable mod
-               else
-               {
-                  fprintf(fpout, "    <SearchModification residues=\".\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n", varModsParam.dVarModMass);
-
-                  fprintf(fpout, "     <SpecificityRules>\n");
-                  fprintf(fpout, "       <cvParam accession=\"MS:1001190\" cvRef=\"PSI-MS\" name=\"modification specificity peptide C-term\" />\n");
-                  fprintf(fpout, "     </SpecificityRules>\n");
-
-                  fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
-                        strModRef.c_str(), strModID.c_str(), strModName.c_str());
-                  fprintf(fpout, "    </SearchModification>\n");
-               }
-            }
-         }
-         else if (!bWriteTerminalMods && varModsParam.szVarModChar[i]!='c' && varModsParam.szVarModChar[i]!='n')
+         else if (!bWriteTerminalMods)
          {
             fprintf(fpout, "    <SearchModification residues=\"%c\" massDelta=\"%0.6f\" fixedMod= \"false\" >\n",
-                  varModsParam.szVarModChar[i], varModsParam.dVarModMass);
+                  c, varModsParam.dVarModMass);
 
             fprintf(fpout, "     <cvParam cvRef=\"%s\" accession=\"%s\" name=\"%s\" />\n",
                   strModRef.c_str(), strModID.c_str(), strModName.c_str());
@@ -1150,7 +1159,9 @@ void CometWriteMzIdentML::WriteTolerance(FILE *fpout)
 void CometWriteMzIdentML::WriteInputs(FILE *fpout)
 {
    fprintf(fpout, "  <Inputs>\n");
-   fprintf(fpout, "   <SearchDatabase id=\"DB\" location=\"%s\">\n", g_staticParams.databaseInfo.szDatabase);
+   string strDatabase = g_staticParams.databaseInfo.szDatabase;
+   CometMassSpecUtils::EscapeString(strDatabase);
+   fprintf(fpout, "   <SearchDatabase id=\"DB\" location=\"%s\">\n", strDatabase.c_str());
    fprintf(fpout, "    <FileFormat>\n");
    fprintf(fpout, "     <cvParam cvRef=\"PSI-MS\" accession=\"MS:1001348\" name=\"FASTA format\" />\n");
    fprintf(fpout, "    </FileFormat>\n");
@@ -1169,7 +1180,9 @@ void CometWriteMzIdentML::WriteInputs(FILE *fpout)
    else
       strcpy(szNoPathDatabase, g_staticParams.databaseInfo.szDatabase);
 
-   fprintf(fpout, "     <userParam type=\"string\" name=\"%s\" />\n", szNoPathDatabase);
+   string strNoPathDatabase = szNoPathDatabase;
+   CometMassSpecUtils::EscapeString(strNoPathDatabase);
+   fprintf(fpout, "     <userParam type=\"string\" name=\"%s\" />\n", strNoPathDatabase.c_str());
    fprintf(fpout, "    </DatabaseName>\n");
    fprintf(fpout, "    <cvParam cvRef=\"PSI-MS\" accession=\"MS:1001073\" name=\"database type amino acid\" />\n");
    if (g_staticParams.options.iDecoySearch == 1)
@@ -1186,7 +1199,9 @@ void CometWriteMzIdentML::WriteInputs(FILE *fpout)
    }
    fprintf(fpout, "   </SearchDatabase>\n");
 
-   fprintf(fpout, "   <SpectraData location=\"%s\" id=\"SD\" >\n", g_staticParams.inputFile.szFileName);
+   string strSpectraDataLocation = g_staticParams.inputFile.szFileName;
+   CometMassSpecUtils::EscapeString(strSpectraDataLocation);
+   fprintf(fpout, "   <SpectraData location=\"%s\" id=\"SD\" >\n", strSpectraDataLocation.c_str());
    fprintf(fpout, "    <FileFormat>\n");
 
    char szFormatAccession[24];
@@ -1213,7 +1228,6 @@ void CometWriteMzIdentML::WriteInputs(FILE *fpout)
       strcpy(szSpectrumName, "scan number only nativeID format");
    }
    else if (!strcasecmp(g_staticParams.inputFile.szFileName + iLen - 5, ".mzml")
-         || !strcasecmp(g_staticParams.inputFile.szFileName + iLen - 6, ".mzmlb")
          || !strcasecmp(g_staticParams.inputFile.szFileName + iLen - 8, ".mzml.gz"))
    {
       strcpy (szFormatAccession, "MS:1000584");  // mzML
@@ -1230,8 +1244,7 @@ void CometWriteMzIdentML::WriteInputs(FILE *fpout)
       strcpy(szSpectrumAccession, "MS:1000776");
       strcpy(szSpectrumName, "scan number only nativeID format");
    }
-   else if (!strcasecmp(g_staticParams.inputFile.szFileName + iLen - 4, ".mgf")
-         || !strcasecmp(g_staticParams.inputFile.szFileName + iLen - 7, ".mgf.gz"))
+   else if (!strcasecmp(g_staticParams.inputFile.szFileName + iLen - 4, ".mgf"))
    {
       strcpy (szFormatAccession, "MS:1001062");  // mgf
       strcpy(szFormatName, "Mascot MGF file");
@@ -1269,7 +1282,7 @@ void CometWriteMzIdentML::WriteSpectrumIdentificationList(FILE* fpout,
    double dPrevRT = 0;
    for (std::vector<MzidTmpStruct>::iterator itMzid = (*vMzid).begin(); itMzid < (*vMzid).end(); ++itMzid)
    {
-      char szProteinName[512];
+      char szProteinName[WIDTH_REFERENCE];
       string strProteinName;
       long lOffset;
 
@@ -1316,7 +1329,7 @@ void CometWriteMzIdentML::WriteSpectrumIdentificationList(FILE* fpout,
 
             if (lOffset >= 0)
             {
-               CometMassSpecUtils::GetProteinName(fpdb, lOffset, szProteinName);
+               ResolveTmpProteinName(fpdb, lOffset, szProteinName);
                strProteinName = szProteinName;
                CometMassSpecUtils::EscapeString(strProteinName);
 
@@ -1340,7 +1353,7 @@ void CometWriteMzIdentML::WriteSpectrumIdentificationList(FILE* fpout,
 
             if (lOffset >= 0)
             {
-               CometMassSpecUtils::GetProteinName(fpdb, lOffset, szProteinName);
+               ResolveTmpProteinName(fpdb, lOffset, szProteinName);
                strProteinName = szProteinName;
                CometMassSpecUtils::EscapeString(strProteinName);
 
@@ -1372,17 +1385,20 @@ void CometWriteMzIdentML::WriteSpectrumIdentificationList(FILE* fpout,
       lCount++;
    }
 
-   if (dPrevRT > 0.0)
+   if (!(*vMzid).empty())
    {
-      fprintf(fpout, "     <cvParam cvRef=\"PSI-MS\" accession=\"MS:1000894\" name=\"retention time\" value=\"%0.4f\" unitCvRef=\"UO\" unitAccession=\"UO:0000010\" unitName=\"second\"/>\n", dPrevRT);
-   }
+      if (dPrevRT > 0.0)
+      {
+         fprintf(fpout, "     <cvParam cvRef=\"PSI-MS\" accession=\"MS:1000894\" name=\"retention time\" value=\"%0.4f\" unitCvRef=\"UO\" unitAccession=\"UO:0000010\" unitName=\"second\"/>\n", dPrevRT);
+      }
 
-   fprintf(fpout, "    </SpectrumIdentificationResult>\n");
+      fprintf(fpout, "    </SpectrumIdentificationResult>\n");
+   }
 
    time_t tTime;
    char szDate[48];
    time(&tTime);
-   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", localtime(&tTime));
+   strftime(szDate, 46, "%Y-%m-%dT%H:%M:%S", comet_localtime(&tTime));
 
    fprintf(fpout, "    <cvParam cvRef=\"PSI-MS\" accession=\"MS:1001035\" name=\"date / time search performed\" value=\"%s\" />\n", szDate);
    fprintf(fpout, "   </SpectrumIdentificationList>\n");
@@ -1392,12 +1408,13 @@ void CometWriteMzIdentML::WriteSpectrumIdentificationList(FILE* fpout,
 void CometWriteMzIdentML::PrintTmpPSM(int iWhichQuery,
                                       int iPrintTargetDecoy,
                                       int iBatchNum,
-                                      FILE *fpout)
+                                      FILE *fpout,
+                                      const vector<Query*>& queries)
 {
-   if ((iPrintTargetDecoy != 2 && g_pvQuery.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
-         || (iPrintTargetDecoy == 2 && g_pvQuery.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
+   if ((iPrintTargetDecoy != 2 && queries.at(iWhichQuery)->_pResults[0].fXcorr > g_staticParams.options.dMinimumXcorr)
+         || (iPrintTargetDecoy == 2 && queries.at(iWhichQuery)->_pDecoys[0].fXcorr > g_staticParams.options.dMinimumXcorr))
    {
-      Query* pQuery = g_pvQuery.at(iWhichQuery);
+      Query* pQuery = queries.at(iWhichQuery);
 
       Results *pOutput;
       int iNumPrintLines;
@@ -1476,23 +1493,41 @@ void CometWriteMzIdentML::PrintTmpPSM(int iWhichQuery,
          }
          fprintf(fpout, "\t");
 
-         // semicolon separated list of fpdb pointers for target proteins
+         // semicolon separated list of protein references ("ref:startResidue;") for target
+         // proteins, then for decoy proteins. Plain FASTA: ref = FASTA byte offset. FI_DB/PI_DB:
+         // ref = protein ordinal (start residue unknown, written as 0); every protein bucket
+         // in pWhichProtein / pWhichDecoyProtein is a g_pvProteinsList row and is expanded to
+         // its occurrences, filtered by the PSM's protein-scoped terminal-mod context -- the
+         // same walk as GetProteinNameString(), including its FI_DB fallback to
+         // lProteinFilePosition when neither bucket list is populated.
          std::vector<ProteinEntryStruct>::iterator it;
+         const bool bIndexed = (g_staticParams.iDbType != DbType::FASTA_DB);
+         const unsigned char ucTermMask = bIndexed
+            ? CometMassSpecUtils::ProteinTermContextMask(pOutput[iWhichResult].piVarModSites, pOutput[iWhichResult].usiLenPeptide)
+            : 0;
+         auto printIndexedRow = [&](comet_fileoffset_t lBucket)
+         {
+            if (lBucket < 0 || (size_t)lBucket >= g_pvProteinsList.size())
+               return;
+            ProteinsListCSR::Row row = g_pvProteinsList.at(lBucket);
+            for (size_t j = 0; j < row.size(); ++j)
+            {
+               if (!ProteinsListCSR::flagsSatisfy(row.flags(j), ucTermMask))   // protein-scoped terminal mod: this protein lacks the peptide at that terminus
+                  continue;
+#ifdef _WIN32
+               fprintf(fpout, "%I64d:%d;", (long long)row[j], 0);
+#else
+               fprintf(fpout, "%ld:%d;", (long)row[j], 0);
+#endif
+            }
+         };
+
          if (pOutput[iWhichResult].pWhichProtein.size() > 0)
          {
-            if (g_staticParams.iIndexDb)
+            if (bIndexed)
             {
-               comet_fileoffset_t lEntry = pOutput[iWhichResult].lProteinFilePosition;
-
-               for (auto it = g_pvProteinsList.at(lEntry).begin(); it != g_pvProteinsList.at(lEntry).end(); ++it)
-               {
-#ifdef _WIN32
-                  fprintf(fpout, "%I64d:%d;", *it, 0);
-#else
-                  fprintf(fpout, "%ld:%d;", *it, 0);
-#endif
-               }
-
+               for (it = pOutput[iWhichResult].pWhichProtein.begin(); it != pOutput[iWhichResult].pWhichProtein.end(); ++it)
+                  printIndexedRow((*it).lWhichProtein);
             }
             else
             {
@@ -1507,21 +1542,35 @@ void CometWriteMzIdentML::PrintTmpPSM(int iWhichQuery,
             }
             fprintf(fpout, "\t");
          }
+         else if (g_staticParams.iDbType == DbType::FI_DB && pOutput[iWhichResult].pWhichDecoyProtein.empty())
+         {
+            // legacy FI_DB row with neither list populated; never for an internal decoy
+            // (pWhichDecoyProtein set) -- see GetProteinNameString()
+            printIndexedRow(pOutput[iWhichResult].lProteinFilePosition);
+            fprintf(fpout, "\t");
+         }
          else
          {
             fprintf(fpout, "-1;\t");
          }
 
-         // semicolon separated list of fpdb pointers for decoy proteins
          if (pOutput[iWhichResult].pWhichDecoyProtein.size() > 0)
          {
-            for (it=pOutput[iWhichResult].pWhichDecoyProtein.begin(); it!=pOutput[iWhichResult].pWhichDecoyProtein.end(); ++it)
+            if (bIndexed)
             {
+               for (it = pOutput[iWhichResult].pWhichDecoyProtein.begin(); it != pOutput[iWhichResult].pWhichDecoyProtein.end(); ++it)
+                  printIndexedRow((*it).lWhichProtein);
+            }
+            else
+            {
+               for (it = pOutput[iWhichResult].pWhichDecoyProtein.begin(); it != pOutput[iWhichResult].pWhichDecoyProtein.end(); ++it)
+               {
 #ifdef _WIN32
-               fprintf(fpout, "%I64d:%d;", (*it).lWhichProtein, (*it).iStartResidue);
+                  fprintf(fpout, "%I64d:%d;", (*it).lWhichProtein, (*it).iStartResidue);
 #else
-               fprintf(fpout, "%ld:%d;", (*it).lWhichProtein, (*it).iStartResidue);
+                  fprintf(fpout, "%ld:%d;", (*it).lWhichProtein, (*it).iStartResidue);
 #endif
+               }
             }
             fprintf(fpout, "\t");
          }

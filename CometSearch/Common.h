@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -30,6 +30,10 @@ typedef __int64 comet_fileoffset_t;
 #define comet_ftell(handle) _ftelli64(handle)
 #define PATH_MAX _MAX_PATH
 #define realpath(N,R) _fullpath((R),(N),PATH_MAX)
+// strtok_s has the same (str, delim, context) signature/order as POSIX strtok_r --
+// unlike localtime_s below, a straight #define is sufficient. Same precedent already
+// used by MSToolkit (MSToolkitTypes.h, mzParser.h).
+#define strtok_r strtok_s
 #else
 #include <unistd.h>
 #include <sys/stat.h>
@@ -66,9 +70,45 @@ using namespace std;
 #include <iostream>
 #include <functional>
 
-#define comet_version   "2026.01 rev. 0"
+#include "githubsha.h"
+
+// Thread-safe drop-in replacement for localtime(&t): plain localtime() returns a pointer
+// into a single process-global static struct tm, so two threads calling it concurrently
+// (or one thread using its previous result after another thread's call overwrote it) race.
+// localtime_r (POSIX) and localtime_s (MSVC) both take a caller-supplied buffer instead --
+// but their signatures aren't compatible enough for a single #define (argument order and
+// return type both differ), so this wraps them behind one signature matching localtime()'s.
+// thread_local storage keeps each calling thread's buffer independent without every call
+// site having to declare and pass its own.
+inline struct tm* comet_localtime(const time_t* timep)
+{
+   thread_local struct tm tmResult;
+#ifdef _WIN32
+   return (localtime_s(&tmResult, timep) == 0) ? &tmResult : nullptr;
+#else
+   return localtime_r(timep, &tmResult);
+#endif
+}
+
+#define comet_version   "2026.03 rev. 0"
 #define copyright "(c) University of Washington"
 extern string g_sCometVersion;   // version string including git hash
+
+// Builds the g_sCometVersion value: comet_version, with the short git hash appended in
+// parens when GITHUBSHA was populated by CI (see githubsha.h). Centralized so all call
+// sites (Comet.cpp main(), CometSearchManager::DoSearch(), InitializeSingleSpectrumSearch())
+// stay in sync instead of each re-deriving it.
+inline string BuildCometVersionString()
+{
+   if (strlen(GITHUBSHA) > 0)
+   {
+      string sTmp = string(GITHUBSHA);
+      if (sTmp.size() > 7)
+         sTmp.resize(7);
+      return string(comet_version) + " (" + sTmp + ")";
+   }
+   return string(comet_version);
+}
 
 // Redefined how the bin offset is interpreted and applied.  The valid range for the offset is
 // now between 0.0 and 1.0 and scales to the binWidth.
@@ -85,7 +125,7 @@ extern string g_sCometVersion;   // version string including git hash
 #define cometbitcheck(byte, nbit) ((byte) &   (1<<(nbit)))
 
 using namespace MSToolkit;
-#define logout(szString) std::cerr << szString
+#define logout(szString) std::cout << szString
 #define logerr(szString) std::cerr << szString
 
 #endif // _COMMON_H_

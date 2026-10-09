@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -20,6 +20,12 @@
 #ifndef _COMETMASSSPECUTILS_H_
 #define _COMETMASSSPECUTILS_H_
 
+#ifdef _WIN32
+#pragma comment(lib, "psapi.lib")
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
 #include "CometDataInternal.h"
 
 const double Hydrogen_Mono = 1.007825035;
@@ -48,6 +54,16 @@ public:
                                   comet_fileoffset_t lFilePosition,
                                   string &strSeq);
 
+   // Protein-terminus context a reported PSM requires of a protein occurrence
+   // (ProteinsListCSR::PROT_*_HERE bits): set when its N-/C-terminal variable mod is
+   // protein-scoped ('^' / '$'). Indexed databases only; 0 = no restriction.
+   static unsigned char ProteinTermContextMask(const int* piVarModSites, int iLenPeptide);
+
+   // PROT_NTERM_HERE / PROT_CTERM_HERE required by variable_modNN slot iSlot's position rule:
+   // a protein-terminus rule (fifth field >= 0, sixth 0 = protein N, 1 = protein C); 0 otherwise
+   // (including iSlot < 0).
+   static unsigned char ProteinTermRuleMask(int iSlot);
+
    static void GetProteinNameString(FILE *fpdb,
                                     int iWhichQuery,  // which search
                                     int iWhichResult, // which peptide within the search
@@ -55,24 +71,22 @@ public:
                                     bool bReturnFullProteinString,   // 0 = return accession only, 1 = return full description line
                                     unsigned int *iNumTotProteins,   // matched protein count
                                     vector<string>& vProteinTargets,  // the target protein names
-                                    vector<string>& vProteinDecoys);  // the decoy protein names if applicable
-   // In cometplus_novel_output_only mode:
-   // - no printable novel PSM => false
-   // - all printable PSM novel-only => true
-   // - mixed printable novel+known => true only when the best-Xcorr tie group is novel-only
-   // Printable PSMs include target-side hits and decoy-side hits when decoy_search=2.
+                                    vector<string>& vProteinDecoys,   // the decoy protein names if applicable
+                                    const vector<Query*>& queries);
+
+   // CometPlus novel mode keeps only spectra whose printable best target PSMs
+   // contain a novel assignment.  The writer pipeline passes batch-local query
+   // vectors, so this helper deliberately accepts that vector rather than the
+   // legacy global query list.
    static bool QueryHasNovelTargetResult(FILE *fpdb,
-                                         int iWhichQuery);
+                                         int iWhichQuery,
+                                         const vector<Query*>& queries);
 
    static string GetField(std::string *s,
                           unsigned int n,
                           char cDelimeter);
 
    static void EscapeString(std::string& data);
-
-   static char NormalizeDoubleToChar(double dVal,
-                                     double dMin,
-                                     double dMax);
 
    static double DenormalizeCharToDouble(char dChar,
                                          double dMin,
@@ -85,6 +99,22 @@ public:
 
    static bool DBICompareByMass(const DBIndex& lhs,
                                 const DBIndex& rhs);
+
+   static string GetPeakMemory();
+
+   // Current resident memory in KB, 0 on failure, intended as a point-in-time
+   // snapshot suitable for before/after deltas -- e.g. measuring the incremental
+   // memory cost of a specific phase (see FusedPreloadThenSearch in
+   // CometPreprocess.cpp). This distinction from GetPeakMemory() (a monotonic
+   // process-lifetime high-water mark) only holds on Windows, which has a true
+   // current-RSS query (GetProcessMemoryInfo's WorkingSetSize). macOS and Linux
+   // have no portable current-RSS query via getrusage(), so their
+   // implementations fall back to ru_maxrss -- peak, not current -- making
+   // deltas computed from two calls to this function unreliable on those
+   // platforms (a delta of two peak readings is not the incremental cost of
+   // the phase between them).
+   static size_t GetCurrentWorkingSetKB();
+
 };
 
 #endif // _COMETMASSSPECUTILS_H_

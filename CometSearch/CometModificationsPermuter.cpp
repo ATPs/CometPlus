@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -41,10 +41,20 @@ ModificationsPermuter::~ModificationsPermuter()
 
 //bool DEBUG = false;
 
-// Maximum number of bits that can be set in a modifiable sequence for a given modification.
-// C(25, 5) = 53,130; C(25, 4) = 10,650; C(25, 3) = 2300.  This is more than FRAGINDEX_MAX_COMBINATIONS (65,534)
-unsigned int MAX_BITCOUNT = 24;
+// Maximum number of candidate (modifiable) positions for a single mod type within a
+// peptide's modifiable sequence. Set to MAX_PEPTIDE_LEN - 1 (the hard peptide-length ceiling
+// enforced at CometSearchManager.cpp, peptideLengthRange.iEnd = MAX_PEPTIDE_LEN - 1) plus the
+// two terminal sentinel positions (ModificationsPermuter::TERM_SLOT_BYTES), so no real
+// peptide can ever exceed this -- i.e. this cap is effectively disabled. See
+// docs/20260714_modifications.md for verification (including at this exact boundary) and the
+// prior, much lower default (24) this replaced.
+unsigned int MAX_BITCOUNT = (MAX_PEPTIDE_LEN - 1) + ModificationsPermuter::TERM_SLOT_BYTES;
 int MAX_K_VAL = 10;
+
+// Position-class bytes parallel to MOD_SEQS_POOL (same MOD_SEQS_OFFSET offsets), filled by
+// getModifiableSequences() only when a permuted mod has a position restriction and consumed
+// and released by getModificationCombinations(); empty otherwise.
+static vector<unsigned char> s_vModSeqClass;
 
 int IGNORED_SEQ_CNT = 0; // Sequences that were ignored because they would generate more than FRAGINDEX_MAX_COMBINATIONS combinations.
 
@@ -191,9 +201,14 @@ void ModificationsPermuter::initCombinations(int maxPeptideLen,
             k++;
          }
          
+         // The previous allCombos buffer (either the very first iteration's `combos`
+         // array or an earlier iteration's `temp`) is now fully superseded by `temp` --
+         // nothing else references it, so it must be freed here or it leaks on every
+         // iteration but the last (~70 MB per index build at default params).
+         delete[] allCombos;
          allCombos = temp;
 
-         delete[] combos;  //FIX: confirm this is correct delete to avoid memory leak
+         delete[] combos;
       }
       currentAllCount = totalCount;
       i--;
@@ -245,6 +260,43 @@ vector<string> ModificationsPermuter::readPeptides(string file)
 }
 
 
+string ModificationsPermuter::TranslateModCharsForPermuter(const char* szVarModChar)
+{
+   string sOut;
+
+   for (const char* p = szVarModChar; *p; ++p)
+   {
+      switch (*p)
+      {
+         case 'n':
+            sOut += TERM_PEP_N;
+            sOut += TERM_PROT_N;
+            break;
+         case '^':
+            sOut += TERM_PROT_N;
+            break;
+         case 'c':
+            sOut += TERM_PEP_C;
+            sOut += TERM_PROT_C;
+            break;
+         case '$':
+            sOut += TERM_PROT_C;
+            break;
+         default:
+            sOut += *p;
+            break;
+      }
+   }
+
+   // 'n^' (or 'c$') yields a duplicated sentinel; harmless for matching, but keep the
+   // string canonical so equal mods translate to equal strings.
+   std::sort(sOut.begin(), sOut.end());
+   sOut.erase(std::unique(sOut.begin(), sOut.end()), sOut.end());
+
+   return sOut;
+}
+
+
 // Return a sequence comprising the amino acids in the given peptide that can have a modification. 
 string ModificationsPermuter::getModifiableAas(std::string peptide,
                                                vector<string>& ALL_MODS)
@@ -269,29 +321,161 @@ string ModificationsPermuter::getModifiableAas(std::string peptide,
 }
 
 
-vector<string> ModificationsPermuter::getModifiableSequences(vector<PlainPeptideIndexStruct>& vRawPeptides,
-                                                             int* PEPTIDE_MOD_SEQ_IDXS,
-                                                             vector<string>& ALL_MODS)
+// Fills the MOD_SEQS_POOL/MOD_SEQS_OFFSET flat pool (docs/20260827_PI_memory.md Phase 1)
+// with the unique modifiable sequences, replacing the former vector<string> MOD_SEQS return
+// value (one std::string header + possible heap allocation per unique sequence). The dedup
+// map itself stays a transient unordered_map, freed when this function returns.
+// Position eligibility under the variable_modNN fifth/sixth-field rules, matching what the
+// plain-FASTA path (CometSearch.cpp CountVarMods()/VariableModSearch()/MergeVarMods(),
+// VarModNtermCounted()/VarModCtermCounted()) admits:
+//   residue at peptide position p (length L): d == -2 -> p != L-1; which_term 2 -> p <= d;
+//      3 -> L-1-p <= d; 0 -> at the protein N-terminus and p <= d; 1 -> at the protein
+//      C-terminus and L-1-p <= d
+//   N-terminal site: 2 -> always; 3 -> L-1 <= d; 0 -> at the protein N-terminus;
+//      1 -> at the protein C-terminus and L-1 <= d
+//   C-terminal site: 3 -> always; 2 -> L-1 <= d; 0 -> at the protein N-terminus and
+//      L-1 <= d; 1 -> at the protein C-terminus
+// The protein-terminus rules (0/1) need the peptide's offset in its protein, which an index
+// does not keep: they are exact for d == 0 and, for d > 0, only admit peptides that sit at
+// that protein terminus (CometFragmentIndex::PermuteIndexPeptideMods() warns).
+unsigned char ModificationsPermuter::getPositionClass(int iPos,
+                                                      int iPepLen,
+                                                      bool bProteinNterm,
+                                                      bool bProteinCterm,
+                                                      const vector<ModPositionRule>& vRules)
+{
+   unsigned char ucClass = 0;
+   const int iLast = iPepLen - 1;
+
+   for (int m = 0; m < (int)vRules.size() && m < 8; ++m)
+   {
+      const int d = vRules[m].iTermDistance;
+      const int t = vRules[m].iWhichTerm;
+      bool bOk = true;
+
+      if (d == -2)
+         bOk = (iPos >= 0 && iPos < iPepLen) ? (iPos != iLast) : true;
+      else if (d >= 0)
+      {
+         if (iPos < 0)             // N-terminal site
+            bOk = (t == 2) || (t == 3 && iLast <= d) || (t == 0 && bProteinNterm) || (t == 1 && bProteinCterm && iLast <= d);
+         else if (iPos >= iPepLen) // C-terminal site
+            bOk = (t == 3) || (t == 2 && iLast <= d) || (t == 0 && bProteinNterm && iLast <= d) || (t == 1 && bProteinCterm);
+         else if (t == 0)
+            bOk = bProteinNterm && iPos <= d;
+         else if (t == 1)
+            bOk = bProteinCterm && iLast - iPos <= d;
+         else if (t == 2)
+            bOk = iPos <= d;
+         else if (t == 3)
+            bOk = iLast - iPos <= d;
+      }
+
+      if (bOk)
+         ucClass |= (unsigned char)(1u << m);
+   }
+
+   return ucClass;
+}
+
+
+void ModificationsPermuter::getModifiableSequences(const RawPeptideTable& vRawPeptides,
+                                                   int* PEPTIDE_MOD_SEQ_IDXS,
+                                                   vector<string>& ALL_MODS,
+                                                   bool bIncludeTermini,
+                                                   const vector<ModPositionRule>& vRules)
 {
    std::unordered_map<string, int> modifiableSeqMap;
-   vector<string> ret;
    int pepIdx = 0;
    int modSeqIdx = 0;
    int modifiablePeptides = 0;
 
+   bool bRestricted = false;
+   for (const auto& r : vRules)
+      if (r.IsRestricted())
+         bRestricted = true;
+
+   MOD_SEQS_POOL.clear();
+   MOD_SEQS_OFFSET.clear();
+   MOD_SEQS_OFFSET.push_back(0);
+   s_vModSeqClass.clear();
+
+   string sClasses;
+
+   // A rule's bit only matters where its mod can go at all; elsewhere it is forced to 1 so that
+   // positions a restricted mod cannot take never split the dedup key. Per character, computed
+   // once (bit m set when ALL_MODS[m] does not list the character).
+   unsigned char aucIrrelevant[256];
+   if (bRestricted)
+   {
+      for (int c = 0; c < 256; ++c)
+      {
+         unsigned char uc = 0;
+         for (int m = 0; m < (int)vRules.size() && m < 8; ++m)
+            if (ALL_MODS[m].find((char)c) == string::npos)
+               uc |= (unsigned char)(1u << m);
+         aucIrrelevant[c] = uc;
+      }
+   }
+
    for (auto it = vRawPeptides.begin(); it != vRawPeptides.end(); ++it)
    {
       //FIX: put restriction here for protein mod filter
-      string modifiableAas = getModifiableAas((*it).sPeptide, ALL_MODS);
+      string modifiableAas = getModifiableAas(string((*it).szPeptide, (size_t)(*it).iLen), ALL_MODS);
+
+      if (bRestricted)
+      {
+         // One class byte per modifiable-sequence position, in the same order as the
+         // sequence built below: [N-sentinel][C-sentinel] (when bIncludeTermini) then the
+         // modifiable residues in peptide order.
+         const int iPepLen = (int)(*it).iLen;
+         const bool bProtN = ((*it).cPrevAA == '-');
+         const bool bProtC = ((*it).cNextAA == '-');
+
+         auto irrelevant = [&aucIrrelevant](char c) -> unsigned char { return aucIrrelevant[(unsigned char)c]; };
+
+         sClasses.clear();
+         if (bIncludeTermini)
+         {
+            const char cN = bProtN ? TERM_PROT_N : TERM_PEP_N;
+            const char cC = bProtC ? TERM_PROT_C : TERM_PEP_C;
+            sClasses += (char)(getPositionClass(-1, iPepLen, bProtN, bProtC, vRules) | irrelevant(cN));
+            sClasses += (char)(getPositionClass(iPepLen, iPepLen, bProtN, bProtC, vRules) | irrelevant(cC));
+         }
+         for (int p = 0; p < iPepLen; ++p)
+         {
+            if (isModifiable((*it).szPeptide[p], ALL_MODS))
+               sClasses += (char)(getPositionClass(p, iPepLen, bProtN, bProtC, vRules) | irrelevant((*it).szPeptide[p]));
+         }
+      }
+
+      if (bIncludeTermini)
+      {
+         // Prefix the two terminal sentinel positions, chosen from the peptide's protein
+         // context (the '-' flank marks a protein terminus; the clipped-Met digest pass
+         // records '-' too).  This makes the context part of the dedup key, so peptides that
+         // share modifiable residues but differ in protein-terminus eligibility get distinct
+         // permutation sets and no per-peptide filtering is needed downstream.
+         string sPrefix;
+         sPrefix += ((*it).cPrevAA == '-') ? TERM_PROT_N : TERM_PEP_N;
+         sPrefix += ((*it).cNextAA == '-') ? TERM_PROT_C : TERM_PEP_C;
+         modifiableAas = sPrefix + modifiableAas;
+      }
 
       if (!modifiableAas.empty())
       {
          modifiablePeptides++;
-         std::unordered_map<string, int>::iterator iter = modifiableSeqMap.find(modifiableAas);
+         // With restrictions the class bytes are part of the key (same length as the
+         // sequence, so sequence + classes is unambiguous).
+         const string sKey = bRestricted ? modifiableAas + sClasses : modifiableAas;
+         std::unordered_map<string, int>::iterator iter = modifiableSeqMap.find(sKey);
          if (iter == modifiableSeqMap.end())
          {
-            modifiableSeqMap[modifiableAas] = modSeqIdx;
-            ret.push_back(modifiableAas);
+            modifiableSeqMap[sKey] = modSeqIdx;
+            MOD_SEQS_POOL.insert(MOD_SEQS_POOL.end(), modifiableAas.begin(), modifiableAas.end());
+            MOD_SEQS_OFFSET.push_back((unsigned int)MOD_SEQS_POOL.size());
+            if (bRestricted)
+               s_vModSeqClass.insert(s_vModSeqClass.end(), sClasses.begin(), sClasses.end());
             PEPTIDE_MOD_SEQ_IDXS[pepIdx] = modSeqIdx;
             modSeqIdx++;
          }
@@ -301,10 +485,6 @@ vector<string> ModificationsPermuter::getModifiableSequences(vector<PlainPeptide
             PEPTIDE_MOD_SEQ_IDXS[pepIdx] = idx;
          }
       }
-      else if (g_staticParams.variableModParameters.bVarTermModSearch)
-      {
-         PEPTIDE_MOD_SEQ_IDXS[pepIdx] = -2;
-      }
       else
       {
          PEPTIDE_MOD_SEQ_IDXS[pepIdx] = -1;
@@ -313,24 +493,31 @@ vector<string> ModificationsPermuter::getModifiableSequences(vector<PlainPeptide
       pepIdx++;
    }
 
-   cout << " - " << vRawPeptides.size() << " plain peptides, " << std::to_string(modifiablePeptides) << " modifiable peptides" << endl; // << std::to_string(ret.size()) << " unique modifiable sequences" << endl;
+   MOD_SEQS_POOL.shrink_to_fit();
+   MOD_SEQS_OFFSET.shrink_to_fit();
 
-   return ret;
+   cout << " - "
+        << std::scientific << std::setprecision(3)
+        << static_cast<double>(vRawPeptides.size())
+        << " plain peptides, "
+        << static_cast<double>(modifiablePeptides)
+        << " modifiable peptides" << endl; // << std::to_string(GetNumModSeqs()) << " unique modifiable sequences" << endl;
 }
 
 
-// Iterate over the modSeq and set the bit to 1 if the amino acid at an index matches the given modChar
+// Iterate over the modSeq (pointer + length into MOD_SEQS_POOL, not NUL-terminated) and set
+// the bit to 1 if the amino acid at an index matches the given modChar
 // Example: CMHQQQMK -> 01000010 (for modChar = 'M')
-unsigned long long ModificationsPermuter::getModBitmask(string* modSeq,
-                                                        string sModChars)
+unsigned long long ModificationsPermuter::getModBitmask(const char* modSeq,
+                                                        int iLen,
+                                                        const string& sModChars)
 {
    uint64_t bitMask = 0ULL;
-   long len = (long)(*modSeq).size();
-   for (int i = 0; i < len; ++i)
+   for (int i = 0; i < iLen; ++i)
    {
-      if (sModChars.find((*modSeq)[i]) != string::npos)
+      if (sModChars.find(modSeq[i]) != string::npos)
       {
-         bitMask |= (static_cast <uint64_t> (1ULL) << (len - i - 1));
+         bitMask |= (static_cast <uint64_t> (1ULL) << (iLen - i - 1));
       }
    }
 
@@ -409,22 +596,20 @@ bool ModificationsPermuter::combine(int* modNumbers,
 
    unsigned long long combinedBitmasks = 0;  // use this combined bitmask to check total # of mods
 
+   // Any pairwise overlap between two masks shows up when the later of the two is OR'd
+   // against the accumulated union of all earlier ones, so a single running-union pass
+   // detects the same conflicts an all-pairs (j, k) comparison would, in O(n) instead of
+   // O(n^2), while also leaving combinedBitmasks holding the union of every mask (not just
+   // the last pair visited).
    for (int j = 0; j < modNumCount; ++j)
    {
-      for (int k = j+1; k < modNumCount; ++k)
+      if ((combinedBitmasks & bitmasks[j]) != 0)
       {
-         // cout << "1: "; printBits(bitmasks[j]);
-         // cout << "2: "; printBits(bitmasks[k]);
-         unsigned long long combined = bitmasks[j] & bitmasks[k];
-         combinedBitmasks = bitmasks[j] | bitmasks[k];
-         // cout << "3: "; printBits(combined);
-         if (combined != 0)
-         {
-            // If any two modification combinations have the same bit set then this is not a valid combination.
-            // This can happen when more than one modification is defined on the same amino acid.
-            return false;
-         }
+         // If any two modification combinations have the same bit set then this is not a valid combination.
+         // This can happen when more than one modification is defined on the same amino acid.
+         return false;
       }
+      combinedBitmasks |= bitmasks[j];
    }
 
    // now check if number of mods after combining is greater than total allowed in peptide
@@ -433,11 +618,18 @@ bool ModificationsPermuter::combine(int* modNumbers,
    if (bitCount > (unsigned long long)g_staticParams.variableModParameters.iMaxVarModPerPeptide)
       return false;
 
-   char *mods = new char[modStringLen];
+   // Append this entry's modifications[] array directly to the flat pool
+   // (docs/20260827_PI_memory.md Phase 1), replacing the former per-entry
+   // new char[modStringLen] heap allocation + ModificationNumber struct. The pool stays in
+   // lockstep with MOD_NUM by construction: exactly modStringLen bytes are appended per
+   // accepted combination, all entries of the current modifiable sequence share the same
+   // modStringLen, and GetModNumEntry() (core/Types.h) recovers any entry's slice by
+   // arithmetic from MOD_SEQ_MOD_NUM_POOL_START/MOD_SEQ_MOD_NUM_START. resize()'s fill
+   // value -1 is the "not modified at this position" sentinel the old init loop wrote.
+   size_t tPoolBase = MOD_NUMBERS_POOL.size();
+   MOD_NUMBERS_POOL.resize(tPoolBase + (size_t)modStringLen, (char)-1);
+   char* mods = MOD_NUMBERS_POOL.data() + tPoolBase;
    char modNum;
-
-   for (int i = 0; i < modStringLen; ++i)
-      mods[i] = -1;
 
    for (int i = 0; i < modStringLen; ++i)
    {
@@ -457,20 +649,18 @@ bool ModificationsPermuter::combine(int* modNumbers,
       }
    }
 
-   ModificationNumber modification;
-   MOD_NUM++;  //FIX:  confirm this is not needed either
-   modification.modifications = mods;
-   modification.modStringLen = modStringLen;
-
-   MOD_NUMBERS.push_back(modification);
+   MOD_NUM++;
 
 // TIME_IN_COMBINE += duration(start);
    return true;
 }
 
 
-// Generate all the modification combinations for the given sequence of modifiable amino acids.
-void ModificationsPermuter::generateModifications(string* sequence,
+// Generate all the modification combinations for the given sequence of modifiable amino
+// acids (pointer + length into MOD_SEQS_POOL, not NUL-terminated).
+void ModificationsPermuter::generateModifications(const char* sequence,
+                                                  int iSeqLen,
+                                                  const unsigned char* pClasses,
                                                   vector<int>& vMaxNumVarModsPerMod,
                                                   int* ret_modNumStart,
                                                   int* ret_modNumCount,
@@ -494,7 +684,17 @@ void ModificationsPermuter::generateModifications(string* sequence,
       //FIX: apply protein modifications filter here??
       string sModChars = ALL_MODS[m];
 
-      const unsigned long long bitmask = getModBitmask(sequence, sModChars); // Example: CMHQQQMK -> 01000010 (for modChar = 'M')
+      unsigned long long bitmask = getModBitmask(sequence, iSeqLen, sModChars); // Example: CMHQQQMK -> 01000010 (for modChar = 'M')
+
+      // Position-restricted mod: keep only the positions its rule admits (class bit m).
+      if (pClasses != NULL && m < 8)
+      {
+         for (int i = 0; i < iSeqLen; ++i)
+         {
+            if (!(pClasses[i] & (1u << m)))
+               bitmask &= ~(static_cast<uint64_t>(1ULL) << (iSeqLen - i - 1));
+         }
+      }
 
       if (bitmask != 0)
       {
@@ -507,13 +707,30 @@ void ModificationsPermuter::generateModifications(string* sequence,
             return; 
          }
 
-         int combinationCount = CombinatoricsUtils::getCombinationCount(int(bitCount), vMaxNumVarModsPerMod[m]); // nCk + nCk-1 +...+nC1
+         long long llCombinationCount = CombinatoricsUtils::getCombinationCount(int(bitCount), vMaxNumVarModsPerMod[m]); // nCk + nCk-1 +...+nC1
+
+         // Clamp into the int this and downstream code use for FRAGINDEX_MAX_COMBINATIONS
+         // comparisons/sizing. getCombinationCount() returns int64_t precisely because
+         // C(44,10) and up overflow int, but any value this large is functionally "far more
+         // than FRAGINDEX_MAX_COMBINATIONS" to every caller here -- clamp to a sentinel just
+         // above the cap so the guard right below (and the mirroring one in
+         // getModificationCombinations()) correctly fires instead of silently truncating/
+         // wrapping a huge value into a small or negative int.
+         int combinationCount = (llCombinationCount > FRAGINDEX_MAX_COMBINATIONS)
+            ? (FRAGINDEX_MAX_COMBINATIONS + 1)
+            : (int)llCombinationCount;
 
          if (ignorePeptidesWithTooManyMods() && combinationCount > FRAGINDEX_MAX_COMBINATIONS)
          {
             IGNORED_SEQ_CNT++;
             return;
          }
+
+         // A mod whose per-mod maximum is 0 (or that otherwise yields no valid combination)
+         // contributes nothing; carrying it into Steps 2-3 would allocate a zero-length
+         // combination array that the odometer then reads past.
+         if (combinationCount <= 0)
+            continue;
 
          modIndices.push_back(m);
 
@@ -580,8 +797,8 @@ void ModificationsPermuter::generateModifications(string* sequence,
       }
       if (combinationsFound != combinationsForModArrLen) // Number of combinations found should be the same as the expected number.
       {
-         cout << "ERROR: Unexpected combination count; Found combination count " << std::to_string(combinationsFound) 
-              << "; Expected calculated count is " << std::to_string(combinationsForModArrLen) << "; sequence " << *sequence << endl;
+         cout << "ERROR: Unexpected combination count; Found combination count " << std::to_string(combinationsFound)
+              << "; Expected calculated count is " << std::to_string(combinationsForModArrLen) << "; sequence " << string(sequence, iSeqLen) << endl;
       }
       combinationsForAllMods[idx++] = combinationsForMod;
    }
@@ -657,7 +874,7 @@ void ModificationsPermuter::generateModifications(string* sequence,
                modNumbers[k] = modIndices.at(modIndicesToMerge[k]);
             }
 
-            if (combine(modNumbers, toCombine, modNumCount, (int)(*sequence).length()))
+            if (combine(modNumbers, toCombine, modNumCount, iSeqLen))
             {
                modNumCalculated++;
             }
@@ -727,31 +944,47 @@ void ModificationsPermuter::generateModifications(string* sequence,
 }
 
 
-void ModificationsPermuter::getModificationCombinations(const vector<string> modifiableSeqs,
-                                                        vector<int>& vMaxNumVarModsPerMod,
+// Iterates the unique modifiable sequences already pooled by getModifiableSequences()
+// (MOD_SEQS_POOL/MOD_SEQS_OFFSET) rather than taking a by-value vector<string> copy.
+void ModificationsPermuter::getModificationCombinations(vector<int>& vMaxNumVarModsPerMod,
                                                         vector<string>& ALL_MODS,
                                                         int MOD_CNT,
                                                         int ALL_COMBINATION_CNT,
                                                         unsigned long long* ALL_COMBINATIONS)
 {
-   MOD_SEQ_MOD_NUM_START = new int[modifiableSeqs.size()];
-   MOD_SEQ_MOD_NUM_CNT = new int[modifiableSeqs.size()];
+   const int iNumModSeqs = GetNumModSeqs();
 
-   CombinatoricsUtils::initBinomialCoefficients(g_staticParams.options.peptideLengthRange.iEnd, MAX_K_VAL);
+   MOD_SEQ_MOD_NUM_START = new int[iNumModSeqs];
+   MOD_SEQ_MOD_NUM_CNT = new int[iNumModSeqs];
+   MOD_SEQ_MOD_NUM_POOL_START = new uint64_t[iNumModSeqs];
 
-   int i = 0;
-   for (auto it = modifiableSeqs.begin(); it != modifiableSeqs.end(); ++it)
+   // + TERM_SLOT_BYTES: a modifiable sequence may carry the two terminal sentinel positions.
+   CombinatoricsUtils::initBinomialCoefficients(g_staticParams.options.peptideLengthRange.iEnd + TERM_SLOT_BYTES, MAX_K_VAL);
+
+   for (int i = 0; i < iNumModSeqs; ++i)
    {
-      string modSeq = *it;
+      int iModSeqLen;
+      const char* pModSeq = GetModSeq(i, iModSeqLen);
 
       int modNumStart = -1;
       int modNumCount = 0;
 
-      generateModifications(&modSeq, vMaxNumVarModsPerMod, &modNumStart, &modNumCount, ALL_MODS, MOD_CNT, ALL_COMBINATION_CNT, ALL_COMBINATIONS);
+      // Recorded before this sequence's entries are appended by combine(): together with
+      // MOD_SEQ_MOD_NUM_START/CNT below, this makes every entry's position in
+      // MOD_NUMBERS_POOL computable -- see GetModNumEntry() (core/Types.h).
+      MOD_SEQ_MOD_NUM_POOL_START[i] = (uint64_t)MOD_NUMBERS_POOL.size();
+
+      const unsigned char* pClasses = s_vModSeqClass.empty() ? NULL : s_vModSeqClass.data() + MOD_SEQS_OFFSET[i];
+
+      generateModifications(pModSeq, iModSeqLen, pClasses, vMaxNumVarModsPerMod, &modNumStart, &modNumCount, ALL_MODS, MOD_CNT, ALL_COMBINATION_CNT, ALL_COMBINATIONS);
 
       MOD_SEQ_MOD_NUM_START[i] = modNumStart;
       MOD_SEQ_MOD_NUM_CNT[i] = modNumCount;
-
-      i++;
    }
+
+   // Trim the geometric-growth slack now that the pool's final size is known.
+   MOD_NUMBERS_POOL.shrink_to_fit();
+
+   // The position classes are build-time only: the pool entries now encode the result.
+   vector<unsigned char>().swap(s_vModSeqClass);
 }

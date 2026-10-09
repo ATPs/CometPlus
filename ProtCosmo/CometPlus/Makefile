@@ -17,11 +17,11 @@ endif
 
 UNAME_S := $(shell uname -s)
 ifeq ($(UNAME_S),Darwin)
-   override CXXFLAGS += -O3 -std=c++14 -fpermissive -Wall -Wextra -Wno-char-subscripts -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D__LINUX__ -D_NOSQLITE \
+   override CXXFLAGS += -O3 -std=c++20 -fpermissive -Wall -Wextra -Wno-char-subscripts -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D__LINUX__ -D_NOSQLITE \
       -I$(ROOT)/$(MSTOOLKIT)/include -I$(ROOT)/$(MSTOOLKIT)/extern/expat-2.2.9/lib -I$(ROOT)/$(MSTOOLKIT)/extern/zlib-1.2.11 \
       -I$(ROOT)/CometSearch -I$(ROOT)/$(ASCOREPRO)/include
 else
-   override CXXFLAGS += -O3 -std=c++14 -fpermissive -Wall -Wextra -Wno-char-subscripts -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D__LINUX__ -D_NOSQLITE \
+   override CXXFLAGS += -O3 -std=c++20 -fpermissive -Wall -Wextra -Wno-char-subscripts -D_LARGEFILE_SOURCE -D_FILE_OFFSET_BITS=64 -D__LINUX__ -D_NOSQLITE \
       -I$(ROOT)/$(MSTOOLKIT)/include -I$(ROOT)/$(MSTOOLKIT)/extern/expat-2.2.9/lib -I$(ROOT)/$(MSTOOLKIT)/extern/zlib-1.2.11 \
       -I$(ROOT)/CometSearch -I$(ROOT)/$(ASCOREPRO)/include
 endif
@@ -138,7 +138,7 @@ $(OBJDIR)/PrefilterWorker.o: CometPlus/PrefilterWorker.cpp | $(OBJDIR)
 	${CXX} ${CXXFLAGS} CometPlus/PrefilterWorker.cpp -c -o $@
 
 $(OBJDIR)/StaticCompat.o: CometPlus/StaticCompat.cpp | $(OBJDIR)
-	${CC} -O2 -c CometPlus/StaticCompat.cpp -o $@
+	${CXX} -O2 -c CometPlus/StaticCompat.cpp -o $@
 
 clean:
 	rm -rf $(OBJDIR) $(EXECNAME) cometplus_prefilter_worker

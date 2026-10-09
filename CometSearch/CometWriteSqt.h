@@ -1,4 +1,4 @@
-// Copyright 2023 Jimmy Eng
+// Copyright 2012-2026 Jimmy Eng
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -25,7 +25,8 @@ public:
 
    static void WriteSqt(FILE *fpout,
                         FILE *fpoutd,
-                        FILE *fpdb);
+                        FILE *fpdb,
+                        const vector<Query*>& queries);
 
    static void PrintSqtHeader(FILE *fpout,
                               CometSearchManager &searchMgr);
@@ -34,13 +35,15 @@ private:
    static void PrintResults(int iWhichQuery,
                             int iPrintTargetDecoy,
                             FILE *fpOut,
-                            FILE *fpdb);
+                            FILE *fpdb,
+                            const vector<Query*>& queries);
    static void PrintSqtLine(int iWhichQuery,
                             int iWhichResult,
                             Results *pOutput,
                             FILE *fpOut,
                             FILE *fpdb,
-                            int iPrintTargetDecoy);
+                            int iPrintTargetDecoy,
+                            const vector<Query*>& queries);
 };
 
 #endif
