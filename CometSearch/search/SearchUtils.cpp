@@ -28,6 +28,7 @@ static InputType GetInputType(const char* pszFileName)
 
    if (HasSuffixIgnoreCase(pszFileName, iLen, ".mzXML")
          || HasSuffixIgnoreCase(pszFileName, iLen, ".mzML")
+         || HasSuffixIgnoreCase(pszFileName, iLen, ".mzMLb")
          || HasSuffixIgnoreCase(pszFileName, iLen, ".mzXML.gz")
          || HasSuffixIgnoreCase(pszFileName, iLen, ".mzML.gz"))
    {

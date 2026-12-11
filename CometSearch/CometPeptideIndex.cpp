@@ -16,6 +16,7 @@
 #include "CometPeptideIndex.h"
 #include "CometMassSpecUtils.h"   // ProteinTermRuleMask()
 #include "CometPlusMultiDB.h"
+#include "CometIndexFormat.h"
 
 // For GenerateVariantArray()'s page-granular staging buffer (AllocStagingPages() et al.):
 // mmap/madvise/munmap on POSIX; Windows uses plain malloc/free (see AllocStagingPages()'s
@@ -128,11 +129,11 @@ bool CometPeptideIndex::ReadPeptideIndexSingle(bool bIsRTS)
    // --- Read the two-pointer footer at true EOF ---
    comet_fseek(fp, 0, SEEK_END);
    comet_fileoffset_t clFileSize = comet_ftell(fp);
-   comet_fseek(fp, -2 * (comet_fileoffset_t)clSizeCometFileOffset, SEEK_END);
-
-   comet_fileoffset_t clPeptidesFilePos, clProteinsFilePos;
-   (void)fread(&clPeptidesFilePos, clSizeCometFileOffset, 1, fp);
-   (void)fread(&clProteinsFilePos, clSizeCometFileOffset, 1, fp);
+   comet_fileoffset_t clPeptidesFilePos = 0, clProteinsFilePos = 0;
+   const bool bReadFooter = clFileSize >= 2 * (comet_fileoffset_t)clSizeCometFileOffset
+      && comet_fseek(fp, -2 * (comet_fileoffset_t)clSizeCometFileOffset, SEEK_END) == 0
+      && fread(&clPeptidesFilePos, clSizeCometFileOffset, 1, fp) == 1
+      && fread(&clProteinsFilePos, clSizeCometFileOffset, 1, fp) == 1;
    comet_fileoffset_t clFooterPos = clFileSize - 2 * (comet_fileoffset_t)clSizeCometFileOffset;
 
    // Harden against a truncated/corrupt .idx: every section-size computation below is a
@@ -149,14 +150,17 @@ bool CometPeptideIndex::ReadPeptideIndexSingle(bool bIsRTS)
    // sizeof(uint64_t) (its own tNumRaw count field) from (clProteinsFilePos -
    // clPeptidesFilePos), and a gap of 1-7 bytes -- still "before" under a plain >= check --
    // would underflow that subtraction to a near-SIZE_MAX section size.
-   if (clFileSize < 2 * (comet_fileoffset_t)clSizeCometFileOffset
-      || clPeptidesFilePos < 0
-      || clPeptidesFilePos + (comet_fileoffset_t)sizeof(uint64_t) > clProteinsFilePos
-      || clProteinsFilePos >= clFooterPos)
+   if (!bReadFooter
+      || clPeptidesFilePos < clNamesBase
+      || clProteinsFilePos >= clFooterPos
+      || clPeptidesFilePos >= clProteinsFilePos
+      || clProteinsFilePos - clPeptidesFilePos < (comet_fileoffset_t)sizeof(uint64_t))
    {
       string strErrorMsg = " Error - \"" + string(g_staticParams.databaseInfo.szDatabase)
-         + "\" has corrupt or out-of-order section offsets in its footer; the file is "
-         + "likely truncated or corrupt. Rebuild it with -i or -j.\n";
+         + "\" has a truncated or corrupt unified v" + to_string(CometIndexFormat::iCurrentVersion)
+         + " footer (missing or out-of-order section offsets). Supported format: unified v"
+         + to_string(CometIndexFormat::iCurrentVersion)
+         + ". Rebuild it from the FASTA with -i (fragment ion index) or -j (peptide index).\n";
       g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
       logerr(strErrorMsg);
       fclose(fp);
@@ -1503,7 +1507,8 @@ bool CometPeptideIndex::WritePeptideIndex(ThreadPool* tp)
    // line, v2's index_search_type-only dispatch, or anything pre-unification) are rejected by
    // the version check in ParsePeptideIndexHeader() with a clear rebuild message rather than
    // being misread.
-   fprintf(fptr, "Comet index database v5.  Comet version %s\n", g_sCometVersion.c_str());
+   fprintf(fptr, "Comet index database v%d.  Comet version %s\n",
+      CometIndexFormat::iCurrentVersion, g_sCometVersion.c_str());
    fprintf(fptr, "IndexSearchType: %s\n",
       g_staticParams.options.bCreatePeptideIndex ? "peptide index" : "fragment ion index");
    fprintf(fptr, "InputDB:  %s\n", g_staticParams.databaseInfo.szDatabase);
@@ -1794,18 +1799,13 @@ bool CometPeptideIndex::ParsePeptideIndexHeader(FILE* fp)
 
    rewind(fp);
 
-   if (fgets(szBuf, SIZE_BUF, fp) == NULL
-      || strncmp(szBuf, "Comet index database v5", sizeof("Comet index database v5") - 1) != 0)
+   const bool bReadHeader = fgets(szBuf, SIZE_BUF, fp) != NULL;
+   string strFormatError;
+   if (!CometIndexFormat::ValidateHeader(bReadHeader ? szBuf : "",
+      g_staticParams.databaseInfo.szDatabase, strFormatError))
    {
-      // v5 (2026-09): terminal variable mods are permuted with '^'/'$' protein-terminus codes
-      // in the VariableMod: residue strings and count toward max_variable_mods_in_peptide;
-      // older binaries would silently drop '^'/'$' mods, so v4 and v5 files are mutually
-      // unreadable on purpose (docs/20260915_permuter_terminal_mods.md, D6).
-      string strErrorMsg = " Error - \"" + string(g_staticParams.databaseInfo.szDatabase)
-         + "\" is not a v5 unified index file (v4 and older are intentionally not read: the protein-list layout changed"
-           " for protein-terminal variable mods). Rebuild it from the FASTA with -i (FI_DB) or -j (PI_DB).\n";
-      g_cometStatus.SetStatus(CometResult_Failed, strErrorMsg);
-      logerr(strErrorMsg);
+      g_cometStatus.SetStatus(CometResult_Failed, strFormatError);
+      logerr(strFormatError);
       return false;
    }
 

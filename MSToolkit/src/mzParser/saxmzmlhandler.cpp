@@ -1131,35 +1131,37 @@ uint64_t mzpSAXMzmlHandler::dtohl(uint64_t l, bool bNet) {
 //tag is placed anywhere other than the end of the mzML file.
 f_off mzpSAXMzmlHandler::readIndexOffset() {
 
-  char buffer[200];
-  char chunk[CHUNK];
-  char* start;
-  char* stop;
+  const int tailSize=200;
+  char buffer[tailSize+1];
   int readBytes;
-  size_t sz;
 
   if(!m_bGZCompression){
     FILE* f=fopen(&m_strFileName[0],"r");
-    mzpfseek(f,-200,SEEK_END);
-    sz = fread(buffer,1,200,f);
+    if(f==NULL) return 0;
+    if(mzpfseek(f,-tailSize,SEEK_END)!=0)
+      rewind(f);
+    readBytes=(int)fread(buffer,1,tailSize,f);
     fclose(f);
-    start=strstr(buffer,"<indexListOffset>");
-    stop=strstr(buffer,"</indexListOffset>");
   } else {
-    readBytes = gzObj.extract(fptr, gzObj.getfilesize()-200, (unsigned char*)chunk, CHUNK);
-    chunk[200]='\0';
-    start=strstr(chunk,"<indexListOffset>");
-    stop=strstr(chunk,"</indexListOffset>");
+    f_off size=gzObj.getfilesize();
+    f_off startOffset=size>tailSize ? size-tailSize : 0;
+    readBytes=gzObj.extract(fptr,startOffset,(unsigned char*)buffer,tailSize);
   }
 
-  if(start==NULL || stop==NULL) {
-//  cerr << "No index list offset found. File will not be read." << endl;
-    return 0;
-  }
+  if(readBytes<=0) return 0;
+  buffer[readBytes]='\0';
+
+  const char openTag[]="<indexListOffset>";
+  char* start=strstr(buffer,openTag);
+  if(start==NULL) return 0;
+  start+=sizeof(openTag)-1;
+  char* stop=strstr(start,"</indexListOffset>");
+  if(stop==NULL || stop==start) return 0;
 
   char offset[64];
-  int len=(int)(stop-start-17);
-  strncpy(offset,start+17,len);
+  size_t len=stop-start;
+  if(len>=sizeof(offset)) return 0;
+  memcpy(offset,start,len);
   offset[len]='\0';
   return mzpatoi64(offset);
 

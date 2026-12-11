@@ -232,13 +232,14 @@ bool mzpSAXHandler::parse()
 	char buffer[CHUNK];  //CHUNK=16384
 	int readBytes = 0;
 	bool success = true;
-	int chunk=0;
 
 	if(m_bGZCompression){
-		while (success && (readBytes = gzObj.extract(fptr, 0+chunk*CHUNK, (unsigned char*)buffer, CHUNK))>0) {
+		f_off offset=0;
+		while (success && (readBytes = gzObj.extract(fptr, offset, (unsigned char*)buffer, CHUNK))>0) {
 			success = (XML_Parse(m_parser, buffer, readBytes, false) != 0);
-			chunk++;
+			offset+=readBytes;
 		}
+		if(readBytes<0) return false;
 	} else {
 		while (success && (readBytes = (int) fread(buffer, 1, sizeof(buffer), fptr)) != 0){
 			success = (XML_Parse(m_parser, buffer, readBytes, false) != 0);
@@ -286,7 +287,6 @@ bool mzpSAXHandler::parseOffset(f_off offset){
 	char buffer[CHUNK]; //CHUNK=16384
 	int readBytes = 0;
 	bool success = true;
-	int chunk=0;
 	
 	parserReset();
 	m_bStopParse=false;
@@ -294,11 +294,12 @@ bool mzpSAXHandler::parseOffset(f_off offset){
 	mzpfseek(fptr,offset,SEEK_SET);
 
 	if(m_bGZCompression){
-		while (success && (readBytes = gzObj.extract(fptr, offset+chunk*CHUNK, (unsigned char*)buffer, CHUNK))>0) {
+		while (success && (readBytes = gzObj.extract(fptr, offset, (unsigned char*)buffer, CHUNK))>0) {
 			success = (XML_Parse(m_parser, buffer, readBytes, false) != 0);
-			chunk++;
+			offset+=readBytes;
 			if(m_bStopParse) break;
 		}
+		if(readBytes<0) return false;
 	} else {
 		while (success && (readBytes = (int) fread(buffer, 1, sizeof(buffer), fptr)) != 0) {
 			success = (XML_Parse(m_parser, buffer, readBytes, false) != 0);

@@ -165,6 +165,8 @@ ipch/
 comet.params.new
 
 */*/test*/
+!ProtCosmo/CometPlus/tests/
+!ProtCosmo/CometPlus/tests/test_index_compatibility.py
 # ProtCosmo/CometPlus/multiple_input_db
 **/plan*.md
 

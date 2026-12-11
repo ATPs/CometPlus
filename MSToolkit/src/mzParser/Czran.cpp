@@ -59,14 +59,11 @@ Czran::Czran(){
 	bufferLen=0;
 	fileSize=0;
 	lastBufferOffset=0;
+	lastBufferLen=0;
 }
 
 Czran::~Czran(){
-	if(index!=NULL) free_index();
-	if(buffer!=NULL) free(buffer);
-	if(lastBuffer!=NULL) free(lastBuffer);
-	buffer=NULL;
-	lastBuffer=NULL;
+	free_index();
 }
 
 /* Deallocate an index built by build_index() */
@@ -76,6 +73,16 @@ void Czran::free_index(){
         free(index);
 				index=NULL;
     }
+	//Decompressed data cached from a previous file must not be reused.
+	if(buffer!=NULL) free(buffer);
+	if(lastBuffer!=NULL) free(lastBuffer);
+	buffer=NULL;
+	lastBuffer=NULL;
+	bufferOffset=0;
+	bufferLen=0;
+	lastBufferOffset=0;
+	lastBufferLen=0;
+	fileSize=0;
 }
 
 /* Add an entry to the access point list.  If out of memory, deallocate the
@@ -90,6 +97,7 @@ gz_access * Czran::addpoint(int bits,f_off in, f_off out, unsigned left, unsigne
         index->list = (point*)malloc(sizeof(point) << 3);
         if (index->list == NULL) {
             free(index);
+            index = NULL;
             return NULL;
         }
         index->size = 8;
@@ -138,9 +146,13 @@ int Czran::build_index(FILE *in, f_off span, gz_access **built){
     f_off totin, totout;        /* our own total counters to avoid 4GB limit */
     f_off last;                 /* totout value of last access point */
     gz_access *index;							/* access points being generated */
+    point *list;
     z_stream strm;
     unsigned char input[READCHUNK];
     unsigned char window[WINSIZE];
+
+    free_index();
+    *built = NULL;
 
     /* initialize inflate */
     strm.zalloc = Z_NULL;
@@ -216,19 +228,22 @@ int Czran::build_index(FILE *in, f_off span, gz_access **built){
     } while (ret != Z_STREAM_END);
 
     /* clean up and return index (release unused entries in list) */
-		fileSize=strm.total_out;
     (void)inflateEnd(&strm);
-    index = (gz_access*)realloc(index, sizeof(point) * index->have);
-    index->size = index->have;
+    if (index == NULL)
+        return Z_DATA_ERROR;
+    list = (point*)realloc(index->list, sizeof(point) * index->have);
+    if (list != NULL) {
+        index->list = list;
+        index->size = index->have;
+    }
+    fileSize = totout;
     *built = index;
-    return index->size;
+    return index->have;
 
     /* return error */
   build_index_error:
     (void)inflateEnd(&strm);
-		fileSize=0;
-    if (index != NULL)
-        free_index();
+    free_index();
     return ret;
 }
 
@@ -264,9 +279,10 @@ int Czran::extract(FILE *in, f_off offset) {
 		ret = inflateInit2(&strm, -15);         /* raw inflate */
 		if (ret != Z_OK)
 				return ret;
-		ret = mzpfseek(in, here->in - (here->bits ? 1 : 0), SEEK_SET);
-		if (ret == -1)
+		if (mzpfseek(in, here->in - (here->bits ? 1 : 0), SEEK_SET) != 0) {
+				ret = Z_ERRNO;
 				goto extract_ret;
+		}
 		if (here->bits) {
 				ret = getc(in);
 				if (ret == -1) {
@@ -327,65 +343,67 @@ int Czran::extract(FILE *in, f_off offset) {
 
 }
 
+/* Read up to len uncompressed bytes starting at offset into buf. Returns the
+   number of bytes actually copied (less than len for the final partial read,
+   0 at or beyond the end of the uncompressed data), or a negative zlib error
+   code if the underlying read/inflate fails. */
 int Czran::extract(FILE *in, f_off offset, unsigned char *buf, int len){
 
-	int ret, seg;
+	int ret, seg, total;
+	f_off cur;
+
+	if(index==NULL || index->have<1) return Z_DATA_ERROR;
+	if(buf==NULL || len<=0 || offset<0) return 0;
+	if(offset>=fileSize) return 0;
+
+	//never read past the end of the uncompressed stream
+	if((f_off)len > fileSize-offset) len=(int)(fileSize-offset);
 
 	//see if request was to the last buffer
-	//last buffer is only stored when it doesn't reside in large buffer
-	if(lastBuffer!=NULL && offset==lastBufferOffset){
-		memcpy(buf,lastBuffer,lastBufferLen);
-		return lastBufferLen;
-	}
-
-	//if we don't have the offset, grab it.
-	if(buffer==NULL || offset<bufferOffset || offset>=(bufferOffset+bufferLen)){	
-		ret=extract(in,offset);
-	}
-
-	lastBufferOffset=offset;
-
-	//check if we have all the requested bytes
-	if( (offset+len) <= (bufferOffset+bufferLen) ){
-
-		memcpy(buf,buffer+(offset-bufferOffset),len);
-		if(lastBuffer!=NULL){
-			free(lastBuffer);
-			lastBuffer=NULL;
-		}
+	//last buffer is only stored when the request spanned more than one block
+	if(lastBuffer!=NULL && offset==lastBufferOffset && len<=lastBufferLen){
+		memcpy(buf,lastBuffer,len);
 		return len;
-
-	} else {
-
-		if(lastBuffer!=NULL) free(lastBuffer);
-		lastBuffer=(unsigned char*)malloc(len);
-
-		//otherwise grab what we can and try extending buffer
-		seg=(int)(bufferLen-(offset-bufferOffset));
-		memcpy(buf,buffer+(offset-bufferOffset),seg);
-		len-=seg;
-
-		//get next block
-		ret=extract(in,offset+seg);
-
-		//add remaining bytes
-		if(ret<len){
-			memcpy(buf+seg,buffer,ret);
-			ret+=seg;
-		} else {
-			memcpy(buf+seg,buffer,len);
-			ret=seg+len;
-		}
-
-		if(ret!=lastBufferLen){
-			if(lastBuffer!=NULL) free(lastBuffer);
-			lastBuffer=(unsigned char*)malloc(ret);
-			lastBufferLen=ret;
-		}
-		memcpy(lastBuffer,buf,ret);
-		return ret;
-
 	}
+
+	total=0;
+	while(total<len){
+		cur=offset+total;
+
+		//if we don't have the offset, grab it.
+		if(buffer==NULL || cur<bufferOffset || cur>=(bufferOffset+bufferLen)){
+			ret=extract(in,cur);
+			if(ret<0) return ret;
+			if(buffer==NULL || cur<bufferOffset || cur>=(bufferOffset+bufferLen)) return Z_DATA_ERROR;
+		}
+
+		seg=(int)(bufferOffset+bufferLen-cur);
+		if(seg>len-total) seg=len-total;
+		memcpy(buf+total,buffer+(cur-bufferOffset),seg);
+		total+=seg;
+
+		//request fully served from a single block; no need to remember it
+		if(total==len && cur==offset){
+			if(lastBuffer!=NULL){
+				free(lastBuffer);
+				lastBuffer=NULL;
+			}
+			lastBufferLen=0;
+			return total;
+		}
+	}
+
+	//request spanned blocks; cache it so a repeat request avoids re-inflating
+	if(lastBuffer!=NULL) free(lastBuffer);
+	lastBuffer=(unsigned char*)malloc(total);
+	if(lastBuffer!=NULL){
+		memcpy(lastBuffer,buf,total);
+		lastBufferOffset=offset;
+		lastBufferLen=total;
+	} else {
+		lastBufferLen=0;
+	}
+	return total;
 
 }
 

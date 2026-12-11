@@ -77,7 +77,9 @@ all: $(EXECNAME)
 static:
 	$(MAKE) STATIC=1 all
 
-$(DEPS_STAMP): | $(OBJDIR)
+$(DEPS_STAMP): $(COMETSEARCH)/CometIndexFormat.h $(COMETSEARCH)/CometPeptideIndex.cpp \
+               $(COMETSEARCH)/CometPlusMultiDB.cpp $(COMETSEARCH)/search/SearchUtils.cpp \
+               $(addprefix $(ROOT)/$(MSTOOLKIT)/src/mzParser/,Czran.cpp saxhandler.cpp saxmzmlhandler.cpp saxmzxmlhandler.cpp) | $(OBJDIR)
 ifeq ($(WITH_MZMLB),1)
 	$(MAKE) -C $(ROOT)/$(MSTOOLKIT) CC=$(CC) CXX=$(CXX) $(MSTOOLKIT_MAKE_ARGS) clean
 endif

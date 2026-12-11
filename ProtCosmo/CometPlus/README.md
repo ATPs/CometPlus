@@ -13,6 +13,45 @@ Supported spectrum inputs:
 - `ms2` variants (`ms2`, `cms2`, `bms2`)
 - Thermo RAW (platform/toolchain dependent)
 
+## Index Compatibility
+
+Index compatibility depends on the stored format, not the producing Comet release.
+The current reader and writer support `Comet index database v5.`. The following
+`Comet version ...` text records provenance only: changing the program release
+does not require rebuilding a valid, supported index. Parameter files marked
+`2026.01` are also accepted by the current parameter-version policy.
+
+The original 2026.01 peptide and fragment-ion indexes use different binary
+layouts from unified v5. They still require rebuilding from the source FASTA
+with `-j` (peptide index) or `-i` (fragment ion index). Renaming the header does
+not convert an index. Unsupported formats and malformed headers are diagnosed
+separately from corrupt payloads; no existing index is automatically converted
+or rewritten. Existing multi-index type and setting checks remain in effect,
+and stored modification settings remain authoritative. Some historical files
+also used the v5 label before the protein-occurrence layout was finalized;
+the payload checks still reject those incompatible layouts.
+
+When maintaining the format, keep its version independent of release numbering.
+Change the format version only for incompatible stored-layout or required-semantic
+changes. Compatible optional header additions must retain documented defaults
+for older files. The shared format identifier is used by both readers and writers.
+
+Run the focused regression checks against a rebuilt binary:
+
+```bash
+/data/p/anaconda3/bin/python ProtCosmo/CometPlus/tests/test_index_compatibility.py \
+  --binary ProtCosmo/CometPlus/cometplus
+```
+
+The checks generate tiny FASTA/MGF fixtures and PI/FI indexes in a temporary
+directory. Use `--work-dir /absolute/path/to/empty-directory` to retain the
+fixtures and outputs for inspection. They check release-independent reuse,
+old parameter files, single/multi-index searches, format/corruption diagnostics,
+and unchanged hashes and modification times for reused indexes.
+Add `--mzmlb` to also compare compressed mzMLb searches against the MGF results
+for both PI and FI indexes (requires the optional Python packages `h5py` and
+`numpy`, plus an mzMLb-enabled binary).
+
 ## Build Requirements
 
 - Linux/macOS toolchain with C++14 support

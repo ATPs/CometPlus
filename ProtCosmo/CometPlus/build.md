@@ -12,6 +12,69 @@ For normal CometPlus delivery in this project, the required target is:
 
 Treat `WITH_MZMLB=0` as a fallback/debug profile only.
 
+## Portable Linux x86-64 Build
+
+For distribution, use a complete compiler/sysroot pair and build static dependencies
+with the same baseline. A static executable alone does not remove CPU requirements
+embedded in prebuilt libraries. In particular, the older `build_native_cpp` HDF5
+archive contains SSE4.1 instructions from its native build.
+
+The portable toolchain prepared in this workspace is:
+
+- Prefix: `/data/p/comet/toolchains/gcc13-glibc217`
+- GCC/G++ 13.2.0, binutils 2.40, glibc 2.17 sysroot
+- CPU target: `x86-64`, tuning: `generic`; no `-march=native` or mandatory AVX
+- HDF5: `/data/p/hdf5/hdf5-1.14.4-3_build_gcc13_glibc217`
+- zlib: `/data/p/hdf5/zlib-1.2.11_build_gcc13_glibc217`
+
+The isolated compiler prefix can be recreated from the local Conda package cache:
+
+```bash
+/data/p/anaconda3/bin/conda create --offline -y \
+  -p /data/p/comet/toolchains/gcc13-glibc217 \
+  gcc_impl_linux-64=13.2.0 gxx_impl_linux-64=13.2.0 \
+  sysroot_linux-64=2.17 binutils_impl_linux-64=2.40 ld_impl_linux-64=2.40
+```
+
+Keep the shell in Conda base, then put this toolchain first in `PATH`. Use a clean
+checkout or rebuild all project objects when switching toolchains. Remove the
+cached Expat and zlib archives as well, since `make clean` leaves them in place.
+
+```bash
+export PATH=/data/p/comet/toolchains/gcc13-glibc217/bin:/data/p/anaconda3/bin:/data/p/bin:$PATH
+make -C MSToolkit clean
+/usr/bin/rm -f MSToolkit/obj/libexpat.a MSToolkit/obj/libz.a
+make -C AScorePro clean
+make -C CometSearch clean
+make -C ProtCosmo/CometPlus clean
+make -C ProtCosmo/CometPlus static WITH_MZMLB=1 \
+  HDF5_DIR=/data/p/hdf5/hdf5-1.14.4-3_build_gcc13_glibc217 \
+  HDF5_EXTRA_LIBS="-ldl /data/p/hdf5/zlib-1.2.11_build_gcc13_glibc217/lib/libz.a -lm -lpthread"
+```
+
+Use the explicit zlib archive: the isolated sysroot deliberately does not rely on
+the host's `-lz` library. For rebuilding HDF5, stage the bundled zlib's `libz.a`,
+`zlib.h`, and `zconf.h` from a build with this toolchain into the zlib prefix above.
+Configure HDF5 in a separate build directory with this toolchain's `CC`, `CXX`,
+`AR`, and `RANLIB`, `CFLAGS`/`CXXFLAGS="-O2 -march=x86-64 -mtune=generic"`, and:
+
+```bash
+/data/p/hdf5/hdf5-1.14.4-3/configure \
+  --prefix=/data/p/hdf5/hdf5-1.14.4-3_build_gcc13_glibc217 \
+  --enable-cxx --enable-hl --enable-static --disable-shared \
+  --disable-tools --disable-tests --with-szlib=no \
+  --with-zlib=/data/p/hdf5/zlib-1.2.11_build_gcc13_glibc217
+make
+make install
+```
+
+Verify `file`, `ldd`, and `readelf -l -d -n`: the executable must be static, have
+no interpreter or dynamic-library dependencies, and retain its Linux ABI tag.
+Run real PI/FI searches and compressed mzMLb reads, including in an empty userspace
+with no system libraries when `bwrap` is available. These checks cover the local
+kernel and x86-64 target; they do not certify other CPU architectures or every
+historical Linux kernel.
+
 ## Current Change Validation
 
 For the known-peptide cache feature (`--known_peptide`, `--output_known_peptide`), validation should still use the same required static mzMLb build:

@@ -14,6 +14,7 @@
 
 
 #include "CometPlusMultiDB.h"
+#include "CometIndexFormat.h"
 
 #include <unordered_map>
 #include <set>
@@ -79,18 +80,10 @@ static bool ParseIdxHeaderValues(const string& sPath,
    }
 
    char szBuf[SIZE_BUF];
-   if (fgets(szBuf, SIZE_BUF, fp) == NULL)
+   const bool bReadHeader = fgets(szBuf, SIZE_BUF, fp) != NULL;
+   if (!CometIndexFormat::ValidateHeader(bReadHeader ? szBuf : "", sPath, sErrorMsg))
    {
       fclose(fp);
-      sErrorMsg = " Error - index file is empty: \"" + sPath + "\".\n";
-      return false;
-   }
-
-   string sFirst = szBuf;
-   if (sFirst.find("Comet index database v5") != 0)
-   {
-      fclose(fp);
-      sErrorMsg = " Error - unsupported index header in \"" + sPath + "\": " + sFirst;
       return false;
    }
 

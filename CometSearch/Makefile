@@ -39,6 +39,8 @@ COMETSEARCH_OBJ = $(addprefix $(OBJDIR)/, $(addsuffix .o, $(COMETSEARCH_SRC))) \
 
 all: libcometsearch.a
 
+$(OBJDIR)/CometPeptideIndex.o $(OBJDIR)/CometPlusMultiDB.o: CometIndexFormat.h
+
 libcometsearch.a: $(OBJDIR) $(COMETSEARCH_OBJ)
 	ar rcs libcometsearch.a $(COMETSEARCH_OBJ)
 
